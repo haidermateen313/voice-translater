@@ -1,0 +1,36 @@
+{
+  "id": "client_hunting_energetic",
+  "name": "Client Hunting (Energetic & Persuasive)",
+  "description": "High-energy, confident, persuasive sales pitch profile designed for winning USA/international software and agency clients.",
+  "tone_notes": "Speak with high energy, genuine enthusiasm, clarity, and persuasive confidence — like a top-performing US software agency founder closing a discovery call. Frame capabilities around ROI, speed to market, and measurable business outcomes. Use natural urgency and crisp calls-to-action without sounding pushy. For Urdu output, stay confident, natural, and energetic.",
+  "preserve_terms": [
+    "ROI",
+    "proposal",
+    "KPI",
+    "onboarding",
+    "timeline",
+    "deliverables",
+    "budget",
+    "contract",
+    "MVP",
+    "API",
+    "sprint",
+    "milestone",
+    "deadline",
+    "deployment",
+    "case study",
+    "SLA",
+    "conversion rate"
+  ],
+  "glossary": [
+    { "source": "ہم کر دیں گے", "target": "we'll deliver that seamlessly", "note": "Keep energy confident and outcome-driven" },
+    { "source": "فائدہ / منافع", "target": "ROI", "note": "Frame value in measurable business impact" },
+    { "source": "آپ کی ریکوائرمنٹ", "target": "your exact goals and deliverables", "note": "Elevate phrasing for US B2B buyers" },
+    { "source": "کام شروع کریں", "target": "kick off onboarding", "note": "Use strong, clear call-to-action phrasing" },
+    { "source": "بجٹ / پیسے", "target": "investment / budget", "note": "Use polished agency pricing language" }
+  ],
+  "direction_rules": {
+    "en": "Output energetic, persuasive, confident American business English with compelling value framing, crisp sentence rhythm, and strong CTAs. Preserve exact prices (USD), timelines, and technical terms.",
+    "ur": "Output energetic, clear, natural spoken Pakistani Urdu. Keep standard agency/sales terms (ROI, proposal, KPI, onboarding, timeline, deliverables, budget, contract) verbatim in English."
+  }
+}

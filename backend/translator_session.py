@@ -14,7 +14,7 @@ from typing import Any, Protocol
 from google import genai
 from google.genai import types
 
-from backend.audio_pipeline import int16_pcm_rms
+from backend.audio_pipeline import apply_fade_int16, int16_pcm_rms
 from backend.config import FORBIDDEN_VOICE_PREFIXES
 
 logger = logging.getLogger(__name__)
@@ -329,7 +329,9 @@ class GeminiLiveDriver:
             return None
 
         return TranslationOutput(
-            audio_24k=b"".join(audio_chunks) if audio_chunks else None,
+            audio_24k=(audio_chunks[0] if len(audio_chunks) == 1 else b"".join(audio_chunks))
+            if audio_chunks
+            else None,
             input_transcript=input_text,
             output_transcript=output_text,
             interrupted=interrupted,
@@ -370,7 +372,9 @@ class TranslatorSession:
         auto_reconnect: bool = False,
         max_reconnects: int = 3,
         backoff_base_s: float = 0.5,
-        silence_rms_threshold: float = 20.0,
+        silence_rms_threshold: float = 85.0,
+        silence_hold_rms_threshold: float | None = None,
+        silence_hang_seconds: float = 0.12,
         speech_rms_threshold: float = 150.0,
         vad_start_sensitivity: str | None = "HIGH",
         vad_end_sensitivity: str | None = "HIGH",
@@ -391,7 +395,16 @@ class TranslatorSession:
         self.max_reconnects = max_reconnects
         self.backoff_base_s = backoff_base_s
         self.silence_rms_threshold = float(silence_rms_threshold)
+        self.silence_hold_rms_threshold = (
+            float(silence_hold_rms_threshold)
+            if silence_hold_rms_threshold is not None
+            else min(self.silence_rms_threshold, 50.0)
+        )
+        self.silence_hang_seconds = max(0.0, float(silence_hang_seconds))
         self.speech_rms_threshold = float(speech_rms_threshold)
+        self._gate_open: bool = False
+        self._gate_hang_until: float = 0.0
+        self._fade_samples_24k: int = 72  # 3 ms @ 24 kHz
         self._clock = clock
 
         self.config = build_live_connect_config(
@@ -445,11 +458,11 @@ class TranslatorSession:
             name=f"translator-recv-{self.session_id}",
         )
 
-    async def send_audio(self, pcm_16k: bytes) -> bool:
+    async def send_audio(self, pcm_16k: bytes, is_speech: bool | None = None) -> bool:
         """Forward 16kHz mono int16 PCM audio and update activity/TTFA clocks.
 
-        NEVER propagates driver/WebSocket exceptions: marks session stopped, reports
-        the sanitized error via `_on_error`, and returns `False`.
+        Pass precomputed `is_speech` from callers (e.g. RoomManager) to avoid redundant
+        RMS calculation on the 20 ms hot path. NEVER propagates driver/WS exceptions.
         """
         if not self._running or self._closed or not pcm_16k:
             return False
@@ -457,7 +470,11 @@ class TranslatorSession:
         prev_send = self._last_send_ts
         self._last_send_ts = now
 
-        is_speech = self.speech_rms_threshold <= 0 or int16_pcm_rms(pcm_16k) >= self.speech_rms_threshold
+        if is_speech is None:
+            is_speech = (
+                self.speech_rms_threshold <= 0
+                or int16_pcm_rms(pcm_16k) >= self.speech_rms_threshold
+            )
         if is_speech:
             self.last_activity_ts = now
 
@@ -505,11 +522,35 @@ class TranslatorSession:
                     consecutive_empty_eofs = 0
                     attempts = 0
 
-                    # Drop Gemini's continuous pure-silence output chunks before updating
-                    # activity clock or arming TTFA so 90s idle close & TTFA stay accurate.
+                    # Hysteresis noise gate + 3 ms linear fades: kills Gemini's RMS 20-60
+                    # comfort dithering ("radio hiss") while preserving soft trailing consonants.
                     if output.audio_24k and self.silence_rms_threshold > 0:
-                        if int16_pcm_rms(output.audio_24k) < self.silence_rms_threshold:
-                            output.audio_24k = None
+                        rms = int16_pcm_rms(output.audio_24k)
+                        now_g = self._clock()
+                        was_open = self._gate_open
+                        if rms >= self.silence_rms_threshold:
+                            self._gate_open = True
+                            self._gate_hang_until = now_g + self.silence_hang_seconds
+                        elif was_open and (
+                            rms >= self.silence_hold_rms_threshold or now_g < self._gate_hang_until
+                        ):
+                            self._gate_open = True
+                        else:
+                            self._gate_open = False
+
+                        if not self._gate_open:
+                            if was_open:
+                                output.audio_24k = apply_fade_int16(
+                                    output.audio_24k,
+                                    fade_out_samples=self._fade_samples_24k,
+                                )
+                            else:
+                                output.audio_24k = None
+                        elif not was_open:
+                            output.audio_24k = apply_fade_int16(
+                                output.audio_24k,
+                                fade_in_samples=self._fade_samples_24k,
+                            )
 
                     if (
                         output.audio_24k

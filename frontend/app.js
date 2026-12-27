@@ -1,38 +1,56 @@
-/* Real-Time Voice Translator — Video Call Client (WhatsApp-grade UX)
+/* Real-Time Voice Translator — Apple FaceTime / Host Studio Client
  *
- * CRITICAL ISOLATION & RELIABILITY:
- * - Connects to LiveKit with { autoSubscribe: false }.
- * - Subscribes ONLY to remote human video tracks (NEVER raw mic audio).
- * - Subscribes ONLY to the bot's translated audio track named `to:<my_identity>`.
- * - Verifies `participant.identity === state.botIdentity` on all DataReceived packets.
- * - Single-layer VP8 (with H.264 fallback) + Opus speech preset (24kbps, DTX+RED).
+ * ISOLATION, QUALITY & ROLE ARCHITECTURE:
+ * - Default `/` (or ?role=host) = HOST STUDIO with master controls (languages, tone, mix %, latency).
+ * - `?role=guest&room=<id>` = CLEAN CLIENT VIEW (zero host controls, zero metrics, zero copy-link).
+ * - `autoSubscribe: false` + `adaptiveStream: false` + `dynacast: false` (prevents double-audio & paused video).
+ * - Native codec negotiation (prefers H.264 / browser default, falls back to VP8) + single-layer 360p.
+ * - Studio mic capture: 48 kbps Opus, dtx=false, red=true, voiceIsolation=false (kills watery static).
  */
 
 (() => {
   "use strict";
 
   const RTL_RE = /[\u0591-\u07FF\uFB1D-\uFDFD\uFE70-\uFEFC]/;
-  const DEFAULT_DUCKING_GAIN = 0.12;
   const PEER_ID_STORAGE_KEY = "vt_peer_id";
+  const HOST_TOKEN_PREFIX = "vt_host_token_";
   const RECONNECT_DELAYS_MS = [0, 300, 800, 1500, 3000, 5000, 8000, 10000, 10000, 10000];
+  const LATENCY_LABELS = {
+    150: "Instant (150ms)",
+    250: "Fast (250ms)",
+    400: "Balanced (400ms)",
+    650: "Patient (650ms)",
+  };
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const IS_GUEST = (urlParams.get("role") || "").trim().toLowerCase() === "guest";
+  const ROLE = IS_GUEST ? "guest" : "host";
+
+  document.body.classList.toggle("role-guest", IS_GUEST);
+  document.body.classList.toggle("role-host", !IS_GUEST);
 
   const state = {
+    role: ROLE,
     room: null,
     connected: false,
     joining: false,
     roomId: "",
     peerId: "",
     displayName: "",
+    hostToken: "",
     botIdentity: "translator-bot",
     expectedAudioTrack: "",
     micEnabled: false,
     camEnabled: false,
     speakerMuted: false,
+    mixPercent: 0,
+    vadSilenceMs: 250,
     passthroughNoticeShown: false,
     configSeq: 0,
     dismissedAlertKey: "",
     activeAlertKey: "",
     metricsTimer: null,
+    resTimer: null,
     statusAlertTimer: null,
     analyserCleanup: null,
     encoder: new TextEncoder(),
@@ -43,7 +61,7 @@
 
   const el = {
     statusDot: document.getElementById("statusDot"),
-    connBadge: document.getElementById("connBadge"),
+    connLabel: document.getElementById("connLabel"),
     qualityBadge: document.getElementById("qualityBadge"),
     signalBars: document.getElementById("signalBars"),
     qualityText: document.getElementById("qualityText"),
@@ -69,9 +87,13 @@
     remotePlaceholder: document.getElementById("remotePlaceholder"),
     localPlaceholder: document.getElementById("localPlaceholder"),
     remoteLabel: document.getElementById("remoteLabel"),
+    remoteResBadge: document.getElementById("remoteResBadge"),
     localLabel: document.getElementById("localLabel"),
     micMeterFill: document.getElementById("micMeterFill"),
     tapToHearBtn: document.getElementById("tapToHearBtn"),
+    guestJoinCard: document.getElementById("guestJoinCard"),
+    guestNameInput: document.getElementById("guestNameInput"),
+    guestJoinBtn: document.getElementById("guestJoinBtn"),
     toggleMicBtn: document.getElementById("toggleMicBtn"),
     toggleCamBtn: document.getElementById("toggleCamBtn"),
     toggleSpeakerBtn: document.getElementById("toggleSpeakerBtn"),
@@ -81,9 +103,14 @@
     displayNameInput: document.getElementById("displayNameInput"),
     accessCodeInput: document.getElementById("accessCodeInput"),
     hearLangSelect: document.getElementById("hearLangSelect"),
+    guestHearLangSelect: document.getElementById("guestHearLangSelect"),
     voiceSelect: document.getElementById("voiceSelect"),
     profileSelect: document.getElementById("profileSelect"),
-    duckingToggle: document.getElementById("duckingToggle"),
+    mixValueLabel: document.getElementById("mixValueLabel"),
+    mixSegmented: document.getElementById("mixSegmented"),
+    mixRangeInput: document.getElementById("mixRangeInput"),
+    latencyValueLabel: document.getElementById("latencyValueLabel"),
+    latencySegmented: document.getElementById("latencySegmented"),
     expectedTrackCode: document.getElementById("expectedTrackCode"),
     sourceCaption: document.getElementById("sourceCaption"),
     translatedCaption: document.getElementById("translatedCaption"),
@@ -95,27 +122,26 @@
   function getLiveKit() {
     const lk = window.LivekitClient;
     if (!lk) {
-      throw new Error(
-        "livekit-client bundle not loaded. Check frontend/vendor/livekit-client.umd.min.js."
-      );
+      throw new Error("livekit-client bundle not loaded. Check frontend/vendor/livekit-client.umd.min.js.");
     }
     return lk;
   }
 
   function getOrCreateTabPeerId(displayName) {
+    const key = `${PEER_ID_STORAGE_KEY}_${state.role}`;
     try {
-      const existing = sessionStorage.getItem(PEER_ID_STORAGE_KEY);
+      const existing = sessionStorage.getItem(key);
       if (existing && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/.test(existing)) {
         return existing;
       }
     } catch {
       // sessionStorage may be blocked
     }
-    const slug = (displayName || "peer")
+    const slug = (displayName || state.role)
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 24) || "peer";
+      .slice(0, 20) || state.role;
     const rand =
       window.crypto && crypto.getRandomValues
         ? Array.from(crypto.getRandomValues(new Uint8Array(4)))
@@ -124,7 +150,7 @@
         : Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0");
     const peerId = `${slug}-${rand}`;
     try {
-      sessionStorage.setItem(PEER_ID_STORAGE_KEY, peerId);
+      sessionStorage.setItem(key, peerId);
     } catch {
       // Ignore
     }
@@ -136,10 +162,11 @@
     if (kind === "connected" || kind === "connecting" || kind === "error") {
       el.statusDot.classList.add(kind);
     }
-    el.connBadge.textContent = label;
+    el.connLabel.textContent = label;
   }
 
   function updateQualityBadge(quality) {
+    if (IS_GUEST) return;
     const map = {
       excellent: { level: 4, text: "Excellent" },
       good: { level: 3, text: "Good" },
@@ -147,8 +174,7 @@
       lost: { level: 0, text: "Lost" },
       unknown: { level: 0, text: "—" },
     };
-    const key = String(quality || "unknown").toLowerCase();
-    const info = map[key] || map.unknown;
+    const info = map[String(quality || "unknown").toLowerCase()] || map.unknown;
     el.signalBars.dataset.level = String(info.level);
     el.qualityText.textContent = info.text;
   }
@@ -165,9 +191,9 @@
       : "banner banner-row banner-info";
     el.noticeText.textContent = msg;
     el.dismissNoticeBtn.classList.toggle("hidden", !options.dismissible);
-    if (options.switchLang) {
+    if (!IS_GUEST && options.switchLang) {
       el.passthroughSwitchBtn.textContent =
-        options.switchLang === "ur" ? "Switch to Urdu" : "Switch to English";
+        options.switchLang === "ur" ? "Switch Client to English" : "Switch Client to Urdu";
       el.passthroughSwitchBtn.dataset.targetLang = options.switchLang;
       el.passthroughSwitchBtn.classList.remove("hidden");
     } else {
@@ -205,15 +231,13 @@
       state.dismissedAlertKey = "";
       if (state.statusAlertTimer) clearTimeout(state.statusAlertTimer);
       el.statusAlertBanner.className = "banner banner-row banner-ok";
-      el.statusAlertText.textContent = alert.message || "Translation reconnected!";
+      el.statusAlertText.textContent = alert.message || "Translation reconnected.";
       el.statusAlertBanner.classList.remove("hidden");
       state.statusAlertTimer = setTimeout(() => hideStatusAlert(false), 2500);
       return;
     }
 
-    if (key && key === state.dismissedAlertKey) {
-      return;
-    }
+    if (key && key === state.dismissedAlertKey) return;
 
     if (type === "gemini_error" || code) {
       state.activeAlertKey = key;
@@ -224,35 +248,31 @@
       const rateLimited = Boolean(alert.rate_limited) || code === "rate_limit_429";
       if (rateLimited) {
         el.statusAlertBanner.className = "banner banner-row banner-error";
-        el.statusAlertText.textContent =
-          "Gemini API Limit Full (429) — کوٹا ختم ہو گیا ہے، کچھ دیر انتظار کریں یا Paid Tier لگائیں۔";
+        el.statusAlertText.textContent = IS_GUEST
+          ? "Translation service is briefly busy. Please wait a moment."
+          : "Gemini API Limit Full (429) — quota reached. Wait briefly or upgrade to Paid Tier.";
       } else if (code === "invalid_config_1007") {
         el.statusAlertBanner.className = "banner banner-row banner-error";
         el.statusAlertText.textContent =
-          alert.message || "Gemini invalid config (1007). Check model/settings.";
+          alert.message || "Translation configuration error (1007).";
       } else {
         el.statusAlertBanner.className = "banner banner-row banner-warn";
-        el.statusAlertText.textContent =
-          alert.message || "Gemini connection dropped — auto-reconnecting...";
+        el.statusAlertText.textContent = IS_GUEST
+          ? "Reconnecting audio translation…"
+          : alert.message || "Gemini connection dropped — auto-reconnecting…";
       }
       el.statusAlertBanner.classList.remove("hidden");
     }
   }
 
   function showMediaWarning(msg) {
-    if (msg) {
-      el.mediaWarningText.textContent = msg;
-    }
+    if (msg) el.mediaWarningText.textContent = msg;
     el.mediaWarningBanner.classList.remove("hidden");
   }
 
   function detectDirection(text, langHint) {
-    if (langHint === "ur" || langHint === "ar") {
-      return "rtl";
-    }
-    if (text && RTL_RE.test(text)) {
-      return "rtl";
-    }
+    if (langHint === "ur" || langHint === "ar") return "rtl";
+    if (text && RTL_RE.test(text)) return "rtl";
     return "ltr";
   }
 
@@ -262,11 +282,12 @@
     targetEl.dir = detectDirection(text, langHint);
   }
 
-  function buildHeaders() {
+  function buildHeaders(includeHostToken = false) {
     const headers = { "Content-Type": "application/json" };
-    const code = el.accessCodeInput.value.trim();
-    if (code) {
-      headers["X-Access-Code"] = code;
+    const code = el.accessCodeInput ? el.accessCodeInput.value.trim() : "";
+    if (code) headers["X-Access-Code"] = code;
+    if (includeHostToken && state.hostToken) {
+      headers["X-Host-Token"] = state.hostToken;
     }
     return headers;
   }
@@ -278,27 +299,59 @@
       location.hostname === "[::1]";
     if (!window.isSecureContext && !isLocal) {
       showMediaWarning(
-        `Opened over plain HTTP (${location.origin}). Phones and browsers block mic/camera on non-HTTPS LAN IPs. Use Caddy + mkcert (https://) on Wi-Fi or LiveKit Cloud.`
+        `Opened over plain HTTP (${location.origin}). Browsers require HTTPS for camera and microphone.`
       );
     }
   }
 
+  function updateMixUI(percent) {
+    const pct = Math.max(0, Math.min(15, Math.round(Number(percent) || 0)));
+    state.mixPercent = pct;
+    if (el.mixRangeInput) el.mixRangeInput.value = String(pct);
+    if (el.mixValueLabel) {
+      el.mixValueLabel.textContent = pct === 0 ? "Off (0%)" : `${pct}%`;
+    }
+    if (el.mixSegmented) {
+      for (const btn of el.mixSegmented.querySelectorAll(".seg-btn")) {
+        btn.classList.toggle("active", Number(btn.dataset.mix) === pct);
+      }
+    }
+  }
+
+  function updateLatencyUI(ms) {
+    const val = Math.max(100, Math.min(2000, Math.round(Number(ms) || 250)));
+    state.vadSilenceMs = val;
+    if (el.latencyValueLabel) {
+      el.latencyValueLabel.textContent = LATENCY_LABELS[val] || `${val}ms`;
+    }
+    if (el.latencySegmented) {
+      for (const btn of el.latencySegmented.querySelectorAll(".seg-btn")) {
+        btn.classList.toggle("active", Number(btn.dataset.ms) === val);
+      }
+    }
+  }
+
   function applyUrlParams() {
-    const params = new URLSearchParams(window.location.search);
-    const roomParam = (params.get("room") || "").trim();
-    const hearParam = (params.get("hear") || "").trim().toLowerCase();
-    const nameParam = (params.get("name") || "").trim();
+    const roomParam = (urlParams.get("room") || "").trim();
+    const hearParam = (urlParams.get("hear") || "").trim().toLowerCase();
+    const nameParam = (urlParams.get("name") || "").trim();
 
     if (roomParam) {
       el.roomIdInput.value = roomParam;
-      if (!nameParam && el.displayNameInput.value === "Host") {
-        el.displayNameInput.value = "Guest";
+      try {
+        const savedToken = sessionStorage.getItem(HOST_TOKEN_PREFIX + roomParam);
+        if (!IS_GUEST && savedToken) state.hostToken = savedToken;
+      } catch {
+        // Ignore
       }
     }
     if (nameParam) {
       el.displayNameInput.value = nameParam;
+      if (el.guestNameInput) el.guestNameInput.value = nameParam;
+    } else if (IS_GUEST && el.guestNameInput && !el.guestNameInput.value) {
+      el.guestNameInput.value = "Guest";
     }
-    if (hearParam && el.hearLangSelect.querySelector(`option[value="${hearParam}"]`)) {
+    if (!IS_GUEST && hearParam && el.hearLangSelect.querySelector(`option[value="${hearParam}"]`)) {
       el.hearLangSelect.value = hearParam;
     }
   }
@@ -314,34 +367,37 @@
 
       if (healthRes.ok) {
         const health = await healthRes.json();
-        el.modeBadge.textContent = `${health.duplex_mode} · ${health.swap_mode}`;
-        if (!state.connected && !state.joining) {
-          setStatus("idle", "Ready · Click Join");
+        if (el.modeBadge) {
+          el.modeBadge.textContent = `${health.duplex_mode} · ${health.swap_mode}`;
         }
-        if (!health.gemini_key_configured) {
-          showNotice(
-            "GEMINI_API_KEY is not configured yet in .env — UI & WebRTC room controls work, translation requires the API key.",
-            true,
-            { dismissible: true }
-          );
+        if (!state.connected && !state.joining) {
+          setStatus("idle", IS_GUEST ? "Ready" : "Ready · Click Join");
+        }
+        if (!IS_GUEST && !health.gemini_key_configured) {
+          showNotice("GEMINI_API_KEY is not configured yet in .env.", true, { dismissible: true });
         }
       }
 
       if (langRes.ok) {
         const data = await langRes.json();
         const langs = data.languages || {};
-        el.hearLangSelect.innerHTML = "";
-        for (const [code, info] of Object.entries(langs)) {
-          if (code === "auto") continue;
-          const opt = document.createElement("option");
-          opt.value = code;
-          opt.textContent = `${info.name} (${info.native})`;
-          el.hearLangSelect.appendChild(opt);
-        }
-        if (langs.en) el.hearLangSelect.value = "en";
+        const populateLangSelect = (selectEl, defaultCode) => {
+          if (!selectEl) return;
+          selectEl.innerHTML = "";
+          for (const [code, info] of Object.entries(langs)) {
+            if (code === "auto") continue;
+            const opt = document.createElement("option");
+            opt.value = code;
+            opt.textContent = `${info.name} (${info.native})`;
+            selectEl.appendChild(opt);
+          }
+          if (langs[defaultCode]) selectEl.value = defaultCode;
+        };
+        // Smart defaults for Host Studio: Host hears Urdu, Client hears English.
+        populateLangSelect(el.hearLangSelect, "ur");
+        populateLangSelect(el.guestHearLangSelect, "en");
       }
 
-      // Apply ?room= and ?hear= AFTER languages populate so defaults never overwrite URL params!
       applyUrlParams();
 
       if (voiceRes.ok) {
@@ -351,8 +407,7 @@
         for (const voice of voices) {
           const opt = document.createElement("option");
           opt.value = voice;
-          opt.textContent =
-            voice === "auto" ? "auto (Instant Voice Replication)" : voice;
+          opt.textContent = voice === "auto" ? "Auto (Natural Voice Match)" : voice;
           el.voiceSelect.appendChild(opt);
         }
       }
@@ -370,13 +425,13 @@
           for (const p of profiles) {
             const opt = document.createElement("option");
             opt.value = p.id;
-            opt.textContent = p.name ? `${p.name} (${p.id})` : p.id;
+            opt.textContent = p.name || p.id;
             el.profileSelect.appendChild(opt);
           }
         }
       }
     } catch (err) {
-      showNotice(`Failed to load server metadata: ${err.message}`, true, { dismissible: true });
+      showNotice(`Unable to reach server: ${err.message}`, true, { dismissible: true });
     }
   }
 
@@ -387,9 +442,7 @@
       state.attachedAudioEls.delete(key);
     }
     for (const node of Array.from(el.audioSink.querySelectorAll("audio"))) {
-      if (node.dataset.trackSid === key) {
-        node.remove();
-      }
+      if (node.dataset.trackSid === key) node.remove();
     }
   }
 
@@ -419,7 +472,7 @@
       try {
         await state.room.startAudio();
       } catch {
-        // Ignore; retry button remains visible if still blocked
+        // Retry overlay remains visible if blocked
       }
     }
     for (const audioEl of state.attachedAudioEls.values()) {
@@ -431,24 +484,32 @@
     updateTapToHearOverlay();
   }
 
+  function updateRemoteResBadge() {
+    if (IS_GUEST || !el.remoteResBadge) return;
+    const w = el.remoteVideo.videoWidth || 0;
+    const h = el.remoteVideo.videoHeight || 0;
+    if (w > 0 && h > 0) {
+      el.remoteResBadge.textContent = `${w}×${h}`;
+      el.remoteResBadge.classList.remove("hidden");
+    } else {
+      el.remoteResBadge.classList.add("hidden");
+    }
+  }
+
   function maybeSubscribePublication(lk, publication, participant) {
     if (!participant || !publication) return;
     const isBot = participant.identity === state.botIdentity;
     const pubName = publication.trackName || "";
     const kind = publication.kind;
 
-    // 1. Remote HUMAN video only — NEVER raw human mic audio!
+    // 1. Remote HUMAN video only — NEVER raw mic audio!
     if (!isBot && kind === lk.Track.Kind.Video) {
       publication.setSubscribed(true);
       return;
     }
 
-    // 2. Bot's translated audio ONLY if addressed exclusively to `to:<my_identity>`
-    if (
-      isBot &&
-      kind === lk.Track.Kind.Audio &&
-      pubName === state.expectedAudioTrack
-    ) {
+    // 2. Bot's translated audio ONLY for `to:<my_identity>`
+    if (isBot && kind === lk.Track.Kind.Audio && pubName === state.expectedAudioTrack) {
       publication.setSubscribed(true);
       return;
     }
@@ -460,12 +521,29 @@
 
   function attachTrack(lk, track, publication, participant) {
     const isBot = participant && participant.identity === state.botIdentity;
+
     if (track.kind === lk.Track.Kind.Video && !isBot) {
-      track.attach(el.remoteVideo);
+      // CRITICAL: Avoid resetting mobile video decoder to black on Reconnected!
+      const incomingId = track.mediaStreamTrack && track.mediaStreamTrack.id;
+      const curSrc = el.remoteVideo.srcObject;
+      const alreadyBound =
+        incomingId &&
+        curSrc &&
+        typeof curSrc.getVideoTracks === "function" &&
+        curSrc.getVideoTracks().some((t) => t.id === incomingId && t.readyState === "live");
+
+      if (!alreadyBound) {
+        track.attach(el.remoteVideo);
+      }
       el.remoteVideo.muted = true;
+      el.remoteVideo.onloadedmetadata = () => {
+        el.remoteVideo.play().catch(() => {});
+        updateRemoteResBadge();
+      };
       el.remoteVideo.play().catch(() => {});
       el.remotePlaceholder.classList.add("hidden");
-      el.remoteLabel.textContent = participant.name || participant.identity;
+      el.remoteLabel.textContent = participant.name || (IS_GUEST ? "Host" : "Client");
+      updateRemoteResBadge();
       return;
     }
 
@@ -479,14 +557,11 @@
       const existing = state.attachedAudioEls.get(key);
       if (existing) {
         existing.muted = state.speakerMuted;
-        if (existing.paused && !state.speakerMuted) {
-          safePlayAudioEl(existing);
-        }
+        if (existing.paused && !state.speakerMuted) safePlayAudioEl(existing);
         return;
       }
 
       removeAudioElementsByKey(key);
-
       const audioEl = track.attach();
       audioEl.autoplay = true;
       audioEl.setAttribute("playsinline", "");
@@ -501,14 +576,18 @@
 
   function detachTrack(lk, track, publication) {
     if (track.kind === lk.Track.Kind.Video) {
+      // Only detach & show placeholder if this exact track is the one currently rendered.
+      const detachedId = track.mediaStreamTrack && track.mediaStreamTrack.id;
+      const curSrc = el.remoteVideo.srcObject;
+      const currentLiveIds =
+        curSrc && typeof curSrc.getVideoTracks === "function"
+          ? curSrc.getVideoTracks().filter((t) => t.readyState === "live").map((t) => t.id)
+          : [];
       track.detach(el.remoteVideo);
-      const src = el.remoteVideo.srcObject;
-      const stillHasLiveVideo =
-        src &&
-        typeof src.getVideoTracks === "function" &&
-        src.getVideoTracks().some((t) => t.readyState === "live");
-      if (!stillHasLiveVideo) {
+      const remaining = currentLiveIds.filter((id) => id !== detachedId);
+      if (remaining.length === 0) {
         el.remotePlaceholder.classList.remove("hidden");
+        updateRemoteResBadge();
       }
       return;
     }
@@ -535,51 +614,75 @@
     if (!data || typeof data !== "object") return;
     const peers = data.peers || {};
     const count = Object.keys(peers).length;
-    const passthrough = data.passthrough ? " · passthrough" : "";
-    const duplex = data.duplex_mode || "";
-    el.roomStateSummary.textContent = `Room: ${data.room_id || state.roomId} · ${count} peer(s)${passthrough}`;
-    if (duplex) {
-      el.modeBadge.textContent = `${duplex} · ${data.swap_mode || ""}`.trim();
+    if (el.roomStateSummary) {
+      const passthrough = data.passthrough ? " · passthrough" : "";
+      el.roomStateSummary.textContent = `Room: ${data.room_id || state.roomId} · ${count} connected${passthrough}`;
+    }
+    if (el.modeBadge && data.duplex_mode) {
+      el.modeBadge.textContent = `${data.duplex_mode} · ${data.swap_mode || ""}`.trim();
     }
     const placeholderText = el.remotePlaceholder.querySelector("p");
     if (placeholderText && state.connected) {
       placeholderText.textContent =
         count <= 1
-          ? "Waiting for other person to join..."
-          : "Waiting for remote participant video…";
+          ? IS_GUEST
+            ? "Waiting for host to join…"
+            : "Waiting for client to join…"
+          : "Waiting for video…";
     }
     if ("status_alert" in data) {
       renderStatusAlert(data.status_alert);
     }
-    if (data.passthrough) {
-      const firstPeer = Object.values(peers)[0];
-      const currentLang =
-        firstPeer && firstPeer.hear_language
-          ? String(firstPeer.hear_language).toLowerCase()
-          : "en";
-      const switchTo = currentLang === "ur" ? "en" : "ur";
-      showNotice(
-        `Passthrough ON — both devices selected the same language (${currentLang.toUpperCase()}). Switch one device to translate live.`,
-        true,
-        { switchLang: switchTo }
-      );
-      state.passthroughNoticeShown = true;
-    } else if (state.passthroughNoticeShown) {
-      showNotice("");
-      state.passthroughNoticeShown = false;
+
+    // Sync Host Controls from authoritative room state
+    if (!IS_GUEST) {
+      if (data.default_host_hear_language && el.hearLangSelect) {
+        el.hearLangSelect.value = data.default_host_hear_language;
+      }
+      if (data.default_guest_hear_language && el.guestHearLangSelect) {
+        el.guestHearLangSelect.value = data.default_guest_hear_language;
+      }
+      if (data.profile_id && el.profileSelect && el.profileSelect.querySelector(`option[value="${data.profile_id}"]`)) {
+        el.profileSelect.value = data.profile_id;
+      }
+      if (data.voice && el.voiceSelect && el.voiceSelect.querySelector(`option[value="${data.voice}"]`)) {
+        el.voiceSelect.value = data.voice;
+      }
+      if (typeof data.ducking_enabled === "boolean" || typeof data.ducking_gain === "number") {
+        const pct = data.ducking_enabled ? Math.round((data.ducking_gain || 0) * 100) : 0;
+        updateMixUI(pct);
+      }
+      if (typeof data.vad_silence_duration_ms === "number") {
+        updateLatencyUI(data.vad_silence_duration_ms);
+      }
+
+      if (data.passthrough) {
+        const cur = data.default_guest_hear_language || "en";
+        const switchTo = cur === "ur" ? "en" : "ur";
+        showNotice(
+          `Passthrough ON — both sides are set to ${cur.toUpperCase()}. Switch one side to translate live.`,
+          true,
+          { switchLang: switchTo }
+        );
+        state.passthroughNoticeShown = true;
+      } else if (state.passthroughNoticeShown) {
+        showNotice("");
+        state.passthroughNoticeShown = false;
+      }
     }
   }
 
   async function pollMetrics() {
+    if (IS_GUEST) return;
     try {
-      const res = await fetch("/api/metrics", { headers: buildHeaders() });
+      const res = await fetch("/api/metrics", { headers: buildHeaders(false) });
       if (!res.ok) return;
       const m = await res.json();
       const ttfa =
         m.ttfa_ms && m.ttfa_ms.latest != null
           ? `${Math.round(m.ttfa_ms.latest)} ms`
           : "—";
-      el.ttfaBadge.textContent = `TTFA: ${ttfa}`;
+      el.ttfaBadge.textContent = `Latency: ${ttfa}`;
     } catch {
       // Ignore transient poll errors
     }
@@ -598,23 +701,18 @@
       const tick = () => {
         if (!active) return;
         const vol = analyser.calculateVolume();
-        const pct = Math.min(100, Math.round(vol * 140));
-        el.micMeterFill.style.width = `${pct}%`;
+        el.micMeterFill.style.width = `${Math.min(100, Math.round(vol * 140))}%`;
         rafId = requestAnimationFrame(tick);
       };
       rafId = requestAnimationFrame(tick);
       state.analyserCleanup = () => {
         active = false;
         if (rafId) cancelAnimationFrame(rafId);
-        try {
-          analyser.cleanup();
-        } catch {
-          // Ignore
-        }
+        try { analyser.cleanup(); } catch { /* ignore */ }
         el.micMeterFill.style.width = "0%";
       };
     } catch {
-      // Analyser is optional UX polish
+      // Optional UX polish
     }
   }
 
@@ -626,9 +724,14 @@
   }
 
   async function publishVideoWithFallback(room, lk) {
-    const codecs = ["vp8", "h264"];
+    // Prefer native hardware H.264 / browser default first, then VP8 fallback.
+    const attempts = [
+      { videoCodec: "h264" },
+      { videoCodec: "vp8" },
+      {},
+    ];
     let lastErr = null;
-    for (const codec of codecs) {
+    for (const codecOpt of attempts) {
       let videoTrack = null;
       try {
         try {
@@ -641,12 +744,12 @@
         }
         await room.localParticipant.publishTrack(videoTrack, {
           simulcast: false,
-          videoCodec: codec,
           videoEncoding: {
             maxBitrate: 450000,
             maxFramerate: 20,
           },
           degradationPreference: "maintain-framerate",
+          ...codecOpt,
         });
         videoTrack.attach(el.localVideo);
         el.localVideo.muted = true;
@@ -656,11 +759,7 @@
       } catch (err) {
         lastErr = err;
         if (videoTrack) {
-          try {
-            videoTrack.stop();
-          } catch {
-            // Ignore
-          }
+          try { videoTrack.stop(); } catch { /* ignore */ }
         }
       }
     }
@@ -668,36 +767,38 @@
   }
 
   async function joinCall() {
-    const roomId = el.roomIdInput.value.trim();
-    const displayName = el.displayNameInput.value.trim() || "Guest";
-    if (!roomId) {
-      showNotice("Please enter a Room ID.", true, { dismissible: true });
-      return;
-    }
-    if (state.joining) return;
+    const roomId = (el.roomIdInput.value || "").trim() || "client-demo-1";
+    const displayName = IS_GUEST
+      ? (el.guestNameInput && el.guestNameInput.value.trim()) || "Guest"
+      : (el.displayNameInput.value || "").trim() || "Host";
 
+    if (state.joining) return;
     state.joining = true;
     el.joinBtn.disabled = true;
+    if (el.guestJoinBtn) el.guestJoinBtn.disabled = true;
     setStatus("connecting", "Connecting…");
     showNotice("");
 
     try {
       const lk = getLiveKit();
       const tabPeerId = getOrCreateTabPeerId(displayName);
+      const tokenBody = {
+        room_id: roomId,
+        display_name: displayName,
+        peer_id: tabPeerId,
+        role: state.role,
+        hear_language: IS_GUEST ? "en" : el.hearLangSelect.value,
+        voice: IS_GUEST ? "auto" : el.voiceSelect.value,
+        profile_id: IS_GUEST ? "default_client_call" : el.profileSelect.value,
+        ducking_enabled: !IS_GUEST && state.mixPercent > 0,
+        ducking_gain: IS_GUEST ? 0.0 : state.mixPercent / 100.0,
+        access_code: el.accessCodeInput ? el.accessCodeInput.value.trim() || undefined : undefined,
+      };
+
       const tokenRes = await fetch("/api/token", {
         method: "POST",
-        headers: buildHeaders(),
-        body: JSON.stringify({
-          room_id: roomId,
-          display_name: displayName,
-          peer_id: tabPeerId,
-          hear_language: el.hearLangSelect.value,
-          voice: el.voiceSelect.value,
-          profile_id: el.profileSelect.value,
-          ducking_enabled: el.duckingToggle.checked,
-          ducking_gain: DEFAULT_DUCKING_GAIN,
-          access_code: el.accessCodeInput.value.trim() || undefined,
-        }),
+        headers: buildHeaders(false),
+        body: JSON.stringify(tokenBody),
       });
 
       if (!tokenRes.ok) {
@@ -711,12 +812,20 @@
       state.displayName = displayName;
       state.botIdentity = info.bot_identity || "translator-bot";
       state.expectedAudioTrack = info.expected_audio_track || `to:${info.peer_id}`;
-      el.expectedTrackCode.textContent = state.expectedAudioTrack;
+      if (!IS_GUEST && info.host_token) {
+        state.hostToken = info.host_token;
+        try {
+          sessionStorage.setItem(HOST_TOKEN_PREFIX + info.room_id, info.host_token);
+        } catch {
+          // Ignore
+        }
+      }
+      if (el.expectedTrackCode) el.expectedTrackCode.textContent = state.expectedAudioTrack;
       updateLocalLabel();
 
       if (info.bot_status && info.bot_status.status === "offline") {
         showNotice(
-          info.bot_status.detail || "Translator bot is offline; start livekit-server.",
+          info.bot_status.detail || "Translator service is currently offline.",
           true,
           { dismissible: true }
         );
@@ -724,34 +833,30 @@
 
       const reconnectPolicy = {
         nextRetryDelayInMs: (ctx) => {
-          if (ctx.retryCount >= RECONNECT_DELAYS_MS.length) {
-            return null;
-          }
-          const base = RECONNECT_DELAYS_MS[ctx.retryCount];
-          const jitter = Math.floor(Math.random() * 250);
-          return base + jitter;
+          if (ctx.retryCount >= RECONNECT_DELAYS_MS.length) return null;
+          return RECONNECT_DELAYS_MS[ctx.retryCount] + Math.floor(Math.random() * 250);
         },
       };
 
-      // CRITICAL: autoSubscribe MUST be false to prevent double-audio!
+      // CRITICAL: autoSubscribe=false (no double audio), adaptiveStream=false & dynacast=false
+      // (stops single-layer video pausing silently on resize/mobile).
       const room = new lk.Room({
-        adaptiveStream: true,
-        dynacast: true,
+        adaptiveStream: false,
+        dynacast: false,
         stopMicTrackOnMute: false,
         reconnectPolicy,
         audioCaptureDefaults: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
-          voiceIsolation: true,
+          voiceIsolation: false,
         },
         publishDefaults: {
-          audioPreset: lk.AudioPresets.speech,
-          dtx: true,
+          audioPreset: { maxBitrate: 48000 },
+          dtx: false,
           red: true,
           simulcast: false,
           videoSimulcastLayers: [],
-          videoCodec: "vp8",
           videoEncoding: {
             maxBitrate: 450000,
             maxFramerate: 20,
@@ -777,7 +882,6 @@
             }
           }
         }
-        showNotice("Track subscription briefly failed — retrying…", true, { dismissible: true });
       });
 
       room.on(lk.RoomEvent.TrackSubscribed, (track, publication, participant) => {
@@ -802,26 +906,21 @@
 
       room.on(lk.RoomEvent.ParticipantDisconnected, (participant) => {
         if (participant.identity === state.botIdentity) {
-          showNotice(
-            "Translator bot disconnected — leave and rejoin to restart translation.",
-            true,
-            { dismissible: true }
-          );
+          showNotice("Translator disconnected — end call and rejoin.", true, { dismissible: true });
           return;
         }
         state.remotePeerIds.delete(participant.identity);
         if (state.remotePeerIds.size === 0) {
           el.remotePlaceholder.classList.remove("hidden");
           const p = el.remotePlaceholder.querySelector("p");
-          if (p) p.textContent = "Waiting for other person to join...";
+          if (p) p.textContent = IS_GUEST ? "Waiting for host…" : "Waiting for client…";
           el.remoteLabel.textContent = "Remote Participant";
+          updateRemoteResBadge();
         }
       });
 
       room.on(lk.RoomEvent.ConnectionQualityChanged, (quality, participant) => {
-        if (participant && participant.isLocal) {
-          updateQualityBadge(quality);
-        }
+        if (participant && participant.isLocal) updateQualityBadge(quality);
       });
 
       room.on(lk.RoomEvent.ActiveSpeakersChanged, (speakers) => {
@@ -831,63 +930,46 @@
         );
         el.localTile.classList.toggle("speaking", localSpeaking);
         el.remoteTile.classList.toggle("speaking", remoteSpeaking);
-        if (localSpeaking) {
-          el.micSilenceHint.textContent = "";
-        }
+        if (localSpeaking) el.micSilenceHint.textContent = "";
       });
 
       room.on(lk.RoomEvent.LocalAudioSilenceDetected, () => {
         if (state.micEnabled) {
-          el.micSilenceHint.textContent = "No mic audio detected — check input device.";
+          el.micSilenceHint.textContent = "No mic audio detected — check your microphone.";
         }
       });
 
-      room.on(lk.RoomEvent.Reconnecting, () => {
-        setStatus("connecting", "Reconnecting…");
-      });
+      room.on(lk.RoomEvent.Reconnecting, () => setStatus("connecting", "Reconnecting…"));
 
       room.on(lk.RoomEvent.Reconnected, () => {
-        setStatus("connected", `Connected · ${state.roomId}`);
+        setStatus("connected", "Connected");
         scanExistingParticipants(lk, room);
+        el.remoteVideo.play().catch(() => {});
       });
 
       room.on(lk.RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
-        // CRITICAL: Only trust bot-originated control, caption, and status packets!
-        if (!participant || participant.identity !== state.botIdentity) {
-          return;
-        }
+        // Strictly trust bot-originated data packets only.
+        if (!participant || participant.identity !== state.botIdentity) return;
         try {
-          const text = state.decoder.decode(payload);
-          const msg = JSON.parse(text);
+          const msg = JSON.parse(state.decoder.decode(payload));
           if (topic === "lk.translation") {
-            if (msg.target_peer_id && state.peerId && msg.target_peer_id !== state.peerId) {
-              return;
-            }
+            if (msg.target_peer_id && state.peerId && msg.target_peer_id !== state.peerId) return;
             const srcText = msg.input_text || msg.input_transcript || "";
             const outText = msg.output_text || msg.output_transcript || "";
-            if (srcText) {
-              updateCaption(el.sourceCaption, srcText, msg.source_lang);
-            }
-            if (outText) {
-              updateCaption(el.translatedCaption, outText, msg.target_lang);
-            }
+            if (srcText) updateCaption(el.sourceCaption, srcText, msg.source_lang);
+            if (outText) updateCaption(el.translatedCaption, outText, msg.target_lang);
           } else if (topic === "lk.control") {
             renderRoomState(msg);
           } else if (topic === "lk.status") {
             renderStatusAlert(msg);
           }
         } catch {
-          // Ignore malformed data packets
+          // Ignore malformed packets
         }
       });
 
-      room.on(lk.RoomEvent.Connected, () => {
-        scanExistingParticipants(lk, room);
-      });
-
-      room.on(lk.RoomEvent.AudioPlaybackStatusChanged, () => {
-        updateTapToHearOverlay();
-      });
+      room.on(lk.RoomEvent.Connected, () => scanExistingParticipants(lk, room));
+      room.on(lk.RoomEvent.AudioPlaybackStatusChanged, () => updateTapToHearOverlay());
 
       room.on(lk.RoomEvent.TrackMuted, (pub, participant) => {
         if (!participant || !participant.isLocal) return;
@@ -909,18 +991,14 @@
         updateMediaButtons();
       });
 
-      room.on(lk.RoomEvent.Disconnected, () => {
-        cleanupLocalState(false);
-      });
+      room.on(lk.RoomEvent.Disconnected, () => cleanupLocalState(false));
 
-      await room.connect(info.livekit_url, info.token, {
-        autoSubscribe: false,
-      });
+      await room.connect(info.livekit_url, info.token, { autoSubscribe: false });
       state.connected = true;
-      setStatus("connected", `Connected · ${roomId}`);
+      setStatus("connected", "Connected");
 
-      // Expose Leave & controls immediately (never block Leave during media capture!)
       el.joinBtn.classList.add("hidden");
+      if (el.guestJoinCard) el.guestJoinCard.classList.add("hidden");
       el.leaveBtn.classList.remove("hidden");
       el.toggleMicBtn.disabled = false;
       el.toggleCamBtn.disabled = false;
@@ -928,15 +1006,21 @@
       el.displayNameInput.disabled = true;
       updateLocalLabel();
 
-      // Attempt audio unlock right away; show centered button if browser blocks it.
       await unlockPlaybackFromGesture();
       scanExistingParticipants(lk, room);
 
-      if (state.metricsTimer) clearInterval(state.metricsTimer);
-      state.metricsTimer = setInterval(pollMetrics, 2500);
-      pollMetrics();
+      if (!IS_GUEST) {
+        if (state.metricsTimer) clearInterval(state.metricsTimer);
+        state.metricsTimer = setInterval(pollMetrics, 2500);
+        pollMetrics();
+        // Push initial Host Studio presets cleanly so Guest inherits them immediately.
+        pushHostControls();
+      }
 
-      // Acquire mic & camera asynchronously without blocking Leave button.
+      if (state.resTimer) clearInterval(state.resTimer);
+      state.resTimer = setInterval(updateRemoteResBadge, 2000);
+
+      // Acquire mic & camera without blocking End Call.
       enableLocalMedia(room, lk);
     } catch (err) {
       setStatus("error", "Connection failed");
@@ -944,16 +1028,13 @@
       if (state.room) {
         const oldRoom = state.room;
         state.room = null;
-        try {
-          await oldRoom.disconnect();
-        } catch {
-          // Ignore
-        }
+        try { await oldRoom.disconnect(); } catch { /* ignore */ }
       }
       cleanupLocalState(true);
     } finally {
       state.joining = false;
       el.joinBtn.disabled = false;
+      if (el.guestJoinBtn) el.guestJoinBtn.disabled = false;
     }
   }
 
@@ -962,9 +1043,7 @@
       state.micEnabled = false;
       state.camEnabled = false;
       updateMediaButtons();
-      showMediaWarning(
-        "navigator.mediaDevices.getUserMedia() is unavailable. Serve over HTTPS (Caddy + mkcert) or localhost, or use LiveKit Cloud."
-      );
+      showMediaWarning("Camera/mic require HTTPS (or localhost).");
       return;
     }
 
@@ -972,7 +1051,7 @@
     let micPublished = false;
     let camPublished = false;
 
-    // 1. MICROPHONE independently with Opus speech preset (24kbps, DTX+RED)
+    // 1. Studio Microphone (48 kbps Opus, dtx=false, red=true, voiceIsolation=false)
     let audioTrack = null;
     try {
       try {
@@ -980,7 +1059,7 @@
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
-          voiceIsolation: true,
+          voiceIsolation: false,
         });
       } catch {
         audioTrack = await lk.createLocalAudioTrack();
@@ -990,39 +1069,27 @@
         return;
       }
       await room.localParticipant.publishTrack(audioTrack, {
-        audioPreset: lk.AudioPresets.speech,
-        dtx: true,
+        audioPreset: { maxBitrate: 48000 },
+        dtx: false,
         red: true,
       });
       micPublished = true;
       startMicAnalyser(lk, audioTrack);
     } catch (err) {
       if (audioTrack) {
-        try {
-          audioTrack.stop();
-        } catch {
-          // Ignore
-        }
+        try { audioTrack.stop(); } catch { /* ignore */ }
       }
-      const hint =
-        err.name === "NotAllowedError" || err.name === "SecurityError"
-          ? "Allow microphone permission and use https://."
-          : "Check that a microphone is connected and not used by another app.";
-      errors.push(`Microphone failed (${err.name}: ${err.message}). ${hint}`);
+      errors.push(`Microphone unavailable (${err.name}).`);
     }
 
-    // 2. CAMERA independently (single-layer VP8 -> H.264 fallback)
+    // 2. Camera (single-layer h360, H.264 -> VP8 -> default fallback)
     if (state.connected && state.room === room) {
       try {
         await publishVideoWithFallback(room, lk);
         camPublished = true;
       } catch (err) {
         el.localPlaceholder.classList.remove("hidden");
-        const hint =
-          err.name === "NotAllowedError" || err.name === "SecurityError"
-            ? "Allow camera permission and ensure https://."
-            : "Check that a camera is present and not busy in another app.";
-        errors.push(`Camera failed (${err.name}: ${err.message}). ${hint}`);
+        errors.push(`Camera unavailable (${err.name}).`);
       }
     }
 
@@ -1031,33 +1098,28 @@
     updateMediaButtons();
 
     if (errors.length > 0) {
-      showMediaWarning(errors.join(" | "));
+      showMediaWarning(errors.join(" "));
     } else {
       el.mediaWarningBanner.classList.add("hidden");
     }
   }
 
   function updateLocalLabel() {
-    const name = state.displayName || el.displayNameInput.value.trim() || "You";
+    const name = state.displayName || (IS_GUEST ? "You" : el.displayNameInput.value.trim() || "Host");
     if (!state.connected) {
-      el.localLabel.textContent = `${name} · Preview`;
+      el.localLabel.textContent = name;
       return;
     }
-    const micText = state.micEnabled ? "Mic On" : "Mic Off";
-    const camText = state.camEnabled ? "Cam On" : "Cam Off";
-    el.localLabel.textContent = `${name} · ${micText} · ${camText}`;
+    el.localLabel.textContent = `${name} · ${state.micEnabled ? "Mic On" : "Mic Off"}`;
   }
 
   function updateMediaButtons() {
     el.toggleMicBtn.classList.toggle("off", !state.micEnabled);
-    el.toggleMicBtn.querySelector("span").textContent = state.micEnabled ? "Mic On" : "Mic Off";
+    el.toggleMicBtn.querySelector(".btn-label").textContent = state.micEnabled ? "Mic On" : "Mic Off";
     el.toggleCamBtn.classList.toggle("off", !state.camEnabled);
-    el.toggleCamBtn.querySelector("span").textContent = state.camEnabled ? "Cam On" : "Cam Off";
+    el.toggleCamBtn.querySelector(".btn-label").textContent = state.camEnabled ? "Cam On" : "Cam Off";
     el.toggleSpeakerBtn.classList.toggle("off", state.speakerMuted);
-    el.toggleSpeakerBtn.querySelector("span").textContent = state.speakerMuted
-      ? "Speaker Muted"
-      : "Speaker On";
-    el.toggleSpeakerBtn.firstChild.textContent = state.speakerMuted ? "🔇 " : "🔊 ";
+    el.toggleSpeakerBtn.querySelector(".btn-label").textContent = state.speakerMuted ? "Muted" : "Speaker";
     updateLocalLabel();
   }
 
@@ -1065,9 +1127,7 @@
     state.speakerMuted = !state.speakerMuted;
     for (const audioEl of state.attachedAudioEls.values()) {
       audioEl.muted = state.speakerMuted;
-      if (!state.speakerMuted && audioEl.paused) {
-        safePlayAudioEl(audioEl);
-      }
+      if (!state.speakerMuted && audioEl.paused) safePlayAudioEl(audioEl);
     }
     updateMediaButtons();
     updateTapToHearOverlay();
@@ -1087,13 +1147,9 @@
         }
       }
       state.micEnabled = next ? active : false;
-      if (!state.micEnabled) {
-        el.micSilenceHint.textContent = "";
-      }
+      if (!state.micEnabled) el.micSilenceHint.textContent = "";
     } catch (err) {
-      showNotice(`Could not toggle microphone (${err.name}: ${err.message}).`, true, {
-        dismissible: true,
-      });
+      showNotice(`Could not toggle microphone (${err.name}).`, true, { dismissible: true });
     }
     updateMediaButtons();
   }
@@ -1111,11 +1167,7 @@
           { resolution: lk.VideoPresets.h360.resolution },
           {
             simulcast: false,
-            videoCodec: "vp8",
-            videoEncoding: {
-              maxBitrate: 450000,
-              maxFramerate: 20,
-            },
+            videoEncoding: { maxBitrate: 450000, maxFramerate: 20 },
             degradationPreference: "maintain-framerate",
           }
         );
@@ -1132,86 +1184,63 @@
       state.camEnabled = next ? hasVideo : false;
       el.localPlaceholder.classList.toggle("hidden", state.camEnabled && hasVideo);
     } catch (err) {
-      showNotice(`Could not toggle camera (${err.name}: ${err.message}).`, true, {
-        dismissible: true,
-      });
+      showNotice(`Could not toggle camera (${err.name}).`, true, { dismissible: true });
     }
     updateMediaButtons();
   }
 
-  async function pushConfigUpdate() {
-    if (!state.connected || !state.roomId || !state.peerId) return;
+  async function pushHostControls() {
+    if (IS_GUEST || !state.connected || !state.roomId) return;
     const seq = ++state.configSeq;
 
-    const updates = {
-      peer_id: state.peerId,
-      hear_language: el.hearLangSelect.value,
-      voice: el.voiceSelect.value,
+    const payload = {
+      host_hear_language: el.hearLangSelect.value,
+      guest_hear_language: el.guestHearLangSelect.value,
       profile_id: el.profileSelect.value,
-      ducking_enabled: el.duckingToggle.checked,
-      ducking_gain: DEFAULT_DUCKING_GAIN,
+      voice: el.voiceSelect.value,
+      ducking_enabled: state.mixPercent > 0,
+      ducking_gain: state.mixPercent / 100.0,
+      vad_silence_duration_ms: state.vadSilenceMs,
+      access_code: el.accessCodeInput ? el.accessCodeInput.value.trim() || undefined : undefined,
+      host_token: state.hostToken || undefined,
     };
 
-    let httpSucceeded = false;
     try {
-      const res = await fetch(`/api/room/${encodeURIComponent(state.roomId)}/config`, {
+      const res = await fetch(`/api/room/${encodeURIComponent(state.roomId)}/host-controls`, {
         method: "POST",
-        headers: buildHeaders(),
-        body: JSON.stringify({
-          ...updates,
-          access_code: el.accessCodeInput.value.trim() || undefined,
-        }),
+        headers: buildHeaders(true),
+        body: JSON.stringify(payload),
       });
-      if (seq !== state.configSeq) return; // Stale response; ignore
+      if (seq !== state.configSeq) return;
       if (res.ok) {
         const roomState = await res.json();
         renderRoomState(roomState);
-        httpSucceeded = true;
       } else {
         const body = await res.json().catch(() => ({}));
-        showNotice(body.detail || `Config update failed (${res.status})`, true, {
-          dismissible: true,
-        });
+        showNotice(body.detail || `Host update failed (${res.status})`, true, { dismissible: true });
       }
     } catch (err) {
       if (seq !== state.configSeq) return;
-      showNotice(`Config HTTP update failed (${err.message}); trying data channel.`, true, {
-        dismissible: true,
-      });
-    }
-
-    if (!httpSucceeded && seq === state.configSeq && state.room && state.room.localParticipant) {
-      try {
-        const bytes = state.encoder.encode(JSON.stringify(updates));
-        await state.room.localParticipant.publishData(bytes, {
-          reliable: true,
-          topic: "lk.control",
-        });
-      } catch {
-        // Error notice already shown above
-      }
+      showNotice(`Host update failed: ${err.message}`, true, { dismissible: true });
     }
   }
 
   async function copyInviteLink() {
-    const roomId = el.roomIdInput.value.trim() || "client-demo-1";
-    const myHear = el.hearLangSelect.value || "en";
-    const oppositeHear = myHear === "ur" ? "en" : "ur";
+    const roomId = (el.roomIdInput.value || "").trim() || "client-demo-1";
     const url = new URL(window.location.href);
     url.search = "";
     url.searchParams.set("room", roomId);
-    url.searchParams.set("hear", oppositeHear);
+    url.searchParams.set("role", "guest");
 
     const text = url.toString();
+    const labelSpan = el.copyInviteBtn.querySelector("span");
     try {
       await navigator.clipboard.writeText(text);
-      const prev = el.copyInviteBtn.textContent;
-      el.copyInviteBtn.textContent = "✅ Copied!";
-      setTimeout(() => {
-        el.copyInviteBtn.textContent = prev;
-      }, 1800);
+      const prev = labelSpan.textContent;
+      labelSpan.textContent = "Copied!";
+      setTimeout(() => { labelSpan.textContent = prev; }, 1800);
     } catch {
-      prompt("Copy invite link for the other person:", text);
+      prompt("Copy clean client invite link:", text);
     }
   }
 
@@ -1232,16 +1261,12 @@
     state.camEnabled = false;
     state.remotePeerIds.clear();
     stopMicAnalyser();
-    if (state.metricsTimer) {
-      clearInterval(state.metricsTimer);
-      state.metricsTimer = null;
-    }
+    if (state.metricsTimer) { clearInterval(state.metricsTimer); state.metricsTimer = null; }
+    if (state.resTimer) { clearInterval(state.resTimer); state.resTimer = null; }
     hideStatusAlert(false);
     state.activeAlertKey = "";
     state.dismissedAlertKey = "";
-    for (const audioEl of state.attachedAudioEls.values()) {
-      audioEl.remove();
-    }
+    for (const audioEl of state.attachedAudioEls.values()) audioEl.remove();
     state.attachedAudioEls.clear();
     el.audioSink.innerHTML = "";
     el.remoteVideo.srcObject = null;
@@ -1249,11 +1274,11 @@
     el.remoteTile.classList.remove("speaking");
     el.localTile.classList.remove("speaking");
     el.remotePlaceholder.classList.remove("hidden");
-    const placeholderText = el.remotePlaceholder.querySelector("p");
-    if (placeholderText) placeholderText.textContent = "Waiting for remote participant video…";
     el.localPlaceholder.classList.remove("hidden");
     el.tapToHearBtn.classList.add("hidden");
-    el.joinBtn.classList.remove("hidden");
+    updateRemoteResBadge();
+    if (!IS_GUEST) el.joinBtn.classList.remove("hidden");
+    if (IS_GUEST && el.guestJoinCard) el.guestJoinCard.classList.remove("hidden");
     el.leaveBtn.classList.add("hidden");
     el.toggleMicBtn.disabled = true;
     el.toggleCamBtn.disabled = true;
@@ -1264,16 +1289,22 @@
       showNotice("");
       state.passthroughNoticeShown = false;
     }
-    el.roomStateSummary.textContent = "Room: idle";
+    if (el.roomStateSummary) el.roomStateSummary.textContent = "Room: idle";
     updateQualityBadge("unknown");
     updateMediaButtons();
     if (!preserveErrorStatus) {
-      setStatus("idle", "Ready · Click Join");
+      setStatus("idle", IS_GUEST ? "Ready" : "Ready · Click Join");
     }
   }
 
-  // Bind UI events
+  // Bind events
   el.joinBtn.addEventListener("click", joinCall);
+  if (el.guestJoinBtn) el.guestJoinBtn.addEventListener("click", joinCall);
+  if (el.guestNameInput) {
+    el.guestNameInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") joinCall();
+    });
+  }
   el.leaveBtn.addEventListener("click", leaveCall);
   el.toggleMicBtn.addEventListener("click", toggleMic);
   el.toggleCamBtn.addEventListener("click", toggleCam);
@@ -1283,10 +1314,10 @@
   el.dismissStatusAlertBtn.addEventListener("click", () => hideStatusAlert(true));
   el.dismissNoticeBtn.addEventListener("click", () => showNotice(""));
   el.passthroughSwitchBtn.addEventListener("click", () => {
-    const target = el.passthroughSwitchBtn.dataset.targetLang || "ur";
-    if (el.hearLangSelect.querySelector(`option[value="${target}"]`)) {
-      el.hearLangSelect.value = target;
-      pushConfigUpdate();
+    const target = el.passthroughSwitchBtn.dataset.targetLang || "en";
+    if (el.guestHearLangSelect.querySelector(`option[value="${target}"]`)) {
+      el.guestHearLangSelect.value = target;
+      pushHostControls();
     }
   });
 
@@ -1301,21 +1332,45 @@
     });
   }
 
-  el.hearLangSelect.addEventListener("change", pushConfigUpdate);
-  el.voiceSelect.addEventListener("change", pushConfigUpdate);
-  el.profileSelect.addEventListener("change", pushConfigUpdate);
-  el.duckingToggle.addEventListener("change", pushConfigUpdate);
+  // Host live controls bindings
+  if (!IS_GUEST) {
+    el.hearLangSelect.addEventListener("change", pushHostControls);
+    el.guestHearLangSelect.addEventListener("change", pushHostControls);
+    el.profileSelect.addEventListener("change", pushHostControls);
+    el.voiceSelect.addEventListener("change", pushHostControls);
+
+    if (el.mixSegmented) {
+      el.mixSegmented.addEventListener("click", (e) => {
+        const btn = e.target.closest(".seg-btn");
+        if (!btn) return;
+        updateMixUI(btn.dataset.mix);
+        pushHostControls();
+      });
+    }
+    if (el.mixRangeInput) {
+      el.mixRangeInput.addEventListener("input", () => updateMixUI(el.mixRangeInput.value));
+      el.mixRangeInput.addEventListener("change", pushHostControls);
+    }
+    if (el.latencySegmented) {
+      el.latencySegmented.addEventListener("click", (e) => {
+        const btn = e.target.closest(".seg-btn");
+        if (!btn) return;
+        updateLatencyUI(btn.dataset.ms);
+        pushHostControls();
+      });
+    }
+  }
 
   // Unlock autoplay ONLY when audio is actually blocked AND speaker is NOT muted!
   document.addEventListener("click", (evt) => {
-    if (el.toggleSpeakerBtn && el.toggleSpeakerBtn.contains(evt.target)) {
-      return;
-    }
+    if (el.toggleSpeakerBtn && el.toggleSpeakerBtn.contains(evt.target)) return;
     if (state.room && !state.speakerMuted && !state.room.canPlaybackAudio) {
       unlockPlaybackFromGesture();
     }
   });
 
+  updateMixUI(0);
+  updateLatencyUI(250);
   checkSecureContextHint();
   loadMetadata();
 })();

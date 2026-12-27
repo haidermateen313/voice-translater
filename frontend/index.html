@@ -3,192 +3,329 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Live Voice Translator — Video Call</title>
+  <title>Live Voice Translator</title>
   <link rel="stylesheet" href="/static/styles.css" />
   <script src="/static/vendor/livekit-client.umd.min.js"></script>
 </head>
-<body>
+<body class="role-host">
   <div class="app-shell">
-    <header class="topbar">
+    <!-- Top Header Bar (Host sees full pills & Copy Client Link; Guest sees clean minimal header) -->
+    <header class="topbar glass">
       <div class="brand">
-        <span class="status-dot" id="statusDot" aria-hidden="true"></span>
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/>
+            <path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/>
+          </svg>
+        </div>
         <div>
           <h1>Live Voice Translator</h1>
-          <p class="subtitle">Real-time bilingual call · Speaking language auto-detected</p>
+          <p class="subtitle host-only">Host Studio · Real-time bilingual video call</p>
+          <p class="subtitle guest-only">Secure live translated video call</p>
         </div>
       </div>
-      <div class="badges">
-        <span class="badge" id="connBadge">Ready · Click Join</span>
-        <span class="badge badge-signal" id="qualityBadge" title="Connection quality">
+
+      <div class="topbar-right">
+        <span class="pill" id="connBadge">
+          <span class="status-dot" id="statusDot" aria-hidden="true"></span>
+          <span id="connLabel">Ready</span>
+        </span>
+
+        <span class="pill pill-subtle host-only" id="qualityBadge" title="Connection quality">
           <span class="signal-bars" id="signalBars" data-level="0" aria-hidden="true">
             <i></i><i></i><i></i><i></i>
           </span>
           <span id="qualityText">—</span>
         </span>
-        <span class="badge badge-muted" id="modeBadge">mode: —</span>
-        <span class="badge badge-muted" id="ttfaBadge">TTFA: —</span>
-        <button type="button" class="btn btn-compact" id="copyInviteBtn" title="Copy invite link for the other person">
-          🔗 Copy Link
+
+        <span class="pill pill-subtle host-only" id="ttfaBadge">Latency: —</span>
+
+        <button type="button" class="btn btn-soft host-only" id="copyInviteBtn" title="Copy clean invite link for your client">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+          </svg>
+          <span>Copy Client Link</span>
         </button>
-        <button type="button" class="btn btn-compact mobile-only" id="openSettingsBtn" aria-expanded="false">
-          ⚙️ Settings
+
+        <button type="button" class="btn btn-soft host-only mobile-only" id="openSettingsBtn" aria-expanded="false">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+            <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+            <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+            <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+          </svg>
+          <span>Controls</span>
         </button>
       </div>
     </header>
 
-    <div class="banner banner-tip" id="headphonesBanner" role="note">
-      <strong>🎧 Use headphones or 2 separate devices:</strong>
-      Opening 2 unmuted tabs on the same laptop plays <strong>both voices simultaneously</strong> and causes a speaker→mic feedback loop.
-      For single-laptop testing, click <strong>Speaker</strong> mute on one tab.
+    <!-- Banners -->
+    <div class="banner banner-tip host-only" id="headphonesBanner" role="note">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"/>
+        <path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/>
+      </svg>
+      <span>Use headphones or 2 separate devices. If testing 2 tabs on one laptop, mute <strong>Speaker</strong> on one tab to prevent feedback.</span>
     </div>
 
     <div class="banner banner-warn hidden" id="mediaWarningBanner" role="alert">
-      <strong>Camera / Microphone:</strong>
-      <span id="mediaWarningText">
-        Browsers require <code>https://</code> (or <code>localhost</code>) for mic/camera over LAN IP.
-      </span>
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+        <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+      </svg>
+      <span id="mediaWarningText">Allow camera and microphone access over HTTPS.</span>
     </div>
 
     <div class="banner banner-row banner-error hidden" id="statusAlertBanner" role="alert" aria-live="assertive">
       <span id="statusAlertText"></span>
-      <button type="button" class="banner-close" id="dismissStatusAlertBtn" aria-label="Dismiss alert">✕</button>
+      <button type="button" class="icon-dismiss" id="dismissStatusAlertBtn" aria-label="Dismiss alert">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
     </div>
 
     <div class="banner banner-row banner-info hidden" id="noticeBanner" role="status">
       <span id="noticeText"></span>
       <div class="banner-actions">
-        <button type="button" class="btn btn-compact hidden" id="passthroughSwitchBtn">Switch to Urdu</button>
-        <button type="button" class="banner-close hidden" id="dismissNoticeBtn" aria-label="Dismiss notice">✕</button>
+        <button type="button" class="btn btn-compact btn-primary host-only hidden" id="passthroughSwitchBtn">Switch to Urdu</button>
+        <button type="button" class="icon-dismiss hidden" id="dismissNoticeBtn" aria-label="Dismiss notice">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
     </div>
 
+    <!-- Main Layout -->
     <main class="layout">
+      <!-- Video Stage -->
       <section class="stage">
         <div class="video-grid">
           <div class="video-tile video-remote" id="remoteTile">
             <video id="remoteVideo" autoplay playsinline muted></video>
             <div class="video-placeholder" id="remotePlaceholder">
-              <div class="placeholder-icon">🎥</div>
-              <p>Waiting for remote participant video…</p>
-              <small>Original remote voice is isolated; you hear translated audio only (<code>to:you</code>).</small>
+              <div class="placeholder-circle" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+                </svg>
+              </div>
+              <p>Waiting for video call to start…</p>
+              <small class="host-only">Share the client link above to invite your caller.</small>
+              <small class="guest-only">Enter your name below and tap Join Video Call.</small>
             </div>
-            <div class="tile-label" id="remoteLabel">Remote Participant</div>
 
-            <!-- Centered mobile autoplay recovery overlay -->
+            <div class="tile-label" id="remoteLabel">Remote Participant</div>
+            <div class="res-badge host-only hidden" id="remoteResBadge">0×0</div>
+
+            <!-- Mobile autoplay recovery button -->
             <button type="button" class="tap-audio-overlay hidden" id="tapToHearBtn">
-              🔊 Tap to Hear Translation
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+              </svg>
+              <span>Tap to Hear Translation</span>
             </button>
 
-            <!-- Compact 2-line caption overlay inside video stage -->
+            <!-- Compact 2-line captions inside video stage -->
             <div class="captions-overlay" aria-live="polite">
               <div class="caption-line caption-source" id="sourceCaption" dir="auto"></div>
               <div class="caption-line caption-translated" id="translatedCaption" dir="auto"></div>
             </div>
           </div>
 
+          <!-- Local PiP self-preview -->
           <div class="video-tile video-local" id="localTile">
             <video id="localVideo" autoplay playsinline muted></video>
             <div class="video-placeholder" id="localPlaceholder">
-              <div class="placeholder-icon">📷</div>
-              <p>Camera preview</p>
+              <div class="placeholder-circle small" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                  <circle cx="12" cy="13" r="4"/>
+                </svg>
+              </div>
+              <p>Preview</p>
             </div>
             <div class="mic-meter" aria-hidden="true">
               <div class="mic-meter-fill" id="micMeterFill"></div>
             </div>
-            <div class="tile-label" id="localLabel">You · Preview</div>
+            <div class="tile-label" id="localLabel">You</div>
           </div>
         </div>
 
-        <div class="call-bar">
-          <button type="button" class="btn btn-pill btn-icon" id="toggleMicBtn" disabled title="Toggle microphone">
-            🎤 <span>Mic On</span>
-          </button>
-          <button type="button" class="btn btn-pill btn-icon" id="toggleCamBtn" disabled title="Toggle camera">
-            📹 <span>Cam On</span>
-          </button>
-          <button type="button" class="btn btn-pill btn-icon" id="toggleSpeakerBtn" title="Mute translated audio playback in this tab">
-            🔊 <span>Speaker On</span>
-          </button>
-          <button type="button" class="btn btn-pill btn-primary" id="joinBtn">Join Call</button>
-          <button type="button" class="btn btn-pill btn-danger hidden" id="leaveBtn">End Call</button>
+        <!-- Clean Guest-only Pre-Call Join Card -->
+        <div class="guest-join-card glass guest-only" id="guestJoinCard">
+          <div class="guest-join-inner">
+            <h2>Join Video Call</h2>
+            <p class="hint">Live voice translation is managed automatically by your host.</p>
+            <input type="text" id="guestNameInput" class="input-lg" maxlength="64" placeholder="Enter your name" />
+            <button type="button" class="btn btn-primary btn-lg" id="guestJoinBtn">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+              </svg>
+              <span>Join Video Call</span>
+            </button>
+          </div>
         </div>
 
-        <div class="captions-footer">
-          <span class="caption-meta" id="roomStateSummary">Room: idle</span>
+        <!-- Floating Bottom Apple Call Bar -->
+        <div class="call-bar glass" id="callBar">
+          <button type="button" class="btn-circle" id="toggleMicBtn" disabled title="Toggle microphone" aria-label="Toggle microphone">
+            <svg class="ico-lg ico-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>
+            </svg>
+            <svg class="ico-lg ico-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/>
+              <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/>
+              <line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>
+            </svg>
+            <span class="btn-label">Mic On</span>
+          </button>
+
+          <button type="button" class="btn-circle" id="toggleCamBtn" disabled title="Toggle camera" aria-label="Toggle camera">
+            <svg class="ico-lg ico-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+            </svg>
+            <svg class="ico-lg ico-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"/>
+              <line x1="1" y1="1" x2="23" y2="23"/>
+            </svg>
+            <span class="btn-label">Cam On</span>
+          </button>
+
+          <button type="button" class="btn-circle" id="toggleSpeakerBtn" title="Mute speaker output in this tab" aria-label="Toggle speaker">
+            <svg class="ico-lg ico-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+            </svg>
+            <svg class="ico-lg ico-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
+            </svg>
+            <span class="btn-label">Speaker</span>
+          </button>
+
+          <button type="button" class="btn btn-primary btn-pill host-only" id="joinBtn">Join Call</button>
+
+          <button type="button" class="btn-circle btn-end hidden" id="leaveBtn" title="End call" aria-label="End call">
+            <svg class="ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/>
+              <line x1="23" y1="1" x2="1" y2="23"/>
+            </svg>
+            <span class="btn-label">End</span>
+          </button>
+        </div>
+
+        <div class="stage-footer">
+          <span class="caption-meta host-only" id="roomStateSummary">Room: idle</span>
           <span class="caption-meta" id="micSilenceHint"></span>
         </div>
       </section>
 
-      <aside class="controls-panel" id="controlsPanel">
+      <!-- Frosted Apple Host Studio Controls Panel (COMPLETELY HIDDEN in Guest mode) -->
+      <aside class="controls-panel glass host-only" id="controlsPanel">
         <div class="controls-header">
-          <h2>Call Settings</h2>
-          <button type="button" class="banner-close mobile-only" id="closeSettingsBtn" aria-label="Close settings">✕</button>
+          <div>
+            <h2>Host Controls</h2>
+            <p class="hint">Controls both you &amp; your client live</p>
+          </div>
+          <button type="button" class="icon-dismiss mobile-only" id="closeSettingsBtn" aria-label="Close controls">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
         </div>
 
-        <label class="field">
-          <span>Room ID</span>
-          <input type="text" id="roomIdInput" value="client-demo-1" maxlength="64" placeholder="e.g. client-demo-1" />
-        </label>
-
-        <label class="field">
-          <span>Display Name</span>
-          <input type="text" id="displayNameInput" value="Host" maxlength="64" placeholder="Your name" />
-        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Room ID</span>
+            <input type="text" id="roomIdInput" value="client-demo-1" maxlength="64" placeholder="demo1" />
+          </label>
+          <label class="field">
+            <span>Your Name</span>
+            <input type="text" id="displayNameInput" value="Host" maxlength="64" placeholder="Host" />
+          </label>
+        </div>
 
         <label class="field" id="accessCodeField">
-          <span>Access Code <small>(if configured on server)</small></span>
-          <input type="password" id="accessCodeInput" placeholder="Leave blank if open dev mode" autocomplete="off" />
+          <span>Access Code <small>(optional)</small></span>
+          <input type="password" id="accessCodeInput" placeholder="Leave blank if open" autocomplete="off" />
         </label>
 
         <hr class="divider" />
 
         <label class="field">
-          <span>Language I want to <strong>HEAR</strong></span>
+          <span>My Language (I hear)</span>
           <select id="hearLangSelect">
+            <option value="ur">Urdu (اردو)</option>
+            <option value="en">English (US)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Client's Language (They hear)</span>
+          <select id="guestHearLangSelect">
             <option value="en">English (US)</option>
             <option value="ur">Urdu (اردو)</option>
-            <option value="ja">Japanese (日本語)</option>
-            <option value="zh">Chinese (中文)</option>
           </select>
-          <small class="hint">Speaking language is auto-detected — just speak naturally.</small>
+        </label>
+
+        <label class="field">
+          <span>Tone / Hunting Profile</span>
+          <select id="profileSelect">
+            <option value="default_client_call">default_client_call</option>
+          </select>
         </label>
 
         <label class="field">
           <span>Voice</span>
           <select id="voiceSelect">
-            <option value="auto">auto (Instant Voice Replication)</option>
+            <option value="auto">Auto (Natural Voice Match)</option>
           </select>
         </label>
 
-        <label class="field">
-          <span>Client Profile (Glossary &amp; Tone)</span>
-          <select id="profileSelect">
-            <option value="default_client_call">default_client_call</option>
-          </select>
-          <small class="hint">Changing language, voice, or profile mid-call swaps the live session.</small>
-        </label>
+        <hr class="divider" />
 
-        <label class="toggle-row">
-          <input type="checkbox" id="duckingToggle" />
-          <span>
-            <strong>Original voice ducking (12%)</strong>
-            <small class="hint">Server-side quiet PCM mix behind translation (safe, no double-audio loop).</small>
-          </span>
-        </label>
+        <!-- Apple Segmented Original Voice Mix Control -->
+        <div class="field">
+          <div class="field-top">
+            <span>Original Voice Mix</span>
+            <span class="value-chip" id="mixValueLabel">Off (0%)</span>
+          </div>
+          <div class="segmented" id="mixSegmented" role="group" aria-label="Original voice mix presets">
+            <button type="button" class="seg-btn active" data-mix="0">Off</button>
+            <button type="button" class="seg-btn" data-mix="1">1%</button>
+            <button type="button" class="seg-btn" data-mix="5">5%</button>
+            <button type="button" class="seg-btn" data-mix="10">10%</button>
+            <button type="button" class="seg-btn" data-mix="12">12%</button>
+          </div>
+          <input type="range" id="mixRangeInput" class="apple-slider" min="0" max="15" step="1" value="0" aria-label="Fine original voice mix percentage" />
+          <small class="hint">0% = pure dead silence when nobody talks (recommended).</small>
+        </div>
 
-        <div class="info-card">
-          <h3>Track Isolation Active</h3>
-          <ul>
-            <li><code>autoSubscribe: false</code> enforced</li>
-            <li>Subscribes to remote <strong>video only</strong></li>
-            <li>Audio exclusively from bot track <code id="expectedTrackCode">to:&lt;you&gt;</code></li>
-            <li>Bot data packets identity-verified</li>
-          </ul>
+        <!-- Apple Segmented Response Speed / Latency Control -->
+        <div class="field">
+          <div class="field-top">
+            <span>Response Speed</span>
+            <span class="value-chip" id="latencyValueLabel">Fast (250ms)</span>
+          </div>
+          <div class="segmented" id="latencySegmented" role="group" aria-label="Response speed presets">
+            <button type="button" class="seg-btn" data-ms="150">Instant</button>
+            <button type="button" class="seg-btn active" data-ms="250">Fast</button>
+            <button type="button" class="seg-btn" data-ms="400">Balanced</button>
+            <button type="button" class="seg-btn" data-ms="650">Patient</button>
+          </div>
+        </div>
+
+        <div class="status-meta-card">
+          <div class="meta-row">
+            <span>Mode</span>
+            <span id="modeBadge">—</span>
+          </div>
+          <div class="meta-row">
+            <span>Isolated Audio</span>
+            <code id="expectedTrackCode">to:&lt;you&gt;</code>
+          </div>
         </div>
       </aside>
     </main>
 
-    <!-- Visually hidden (NOT display:none) so mobile Safari/Chrome play WebRTC audio reliably -->
+    <!-- Visually hidden (NOT display:none) so mobile Safari/Chrome keep decoding WebRTC audio -->
     <div id="audioSink" class="audio-sink" aria-hidden="true"></div>
   </div>
 

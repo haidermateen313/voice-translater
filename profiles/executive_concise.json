@@ -1,0 +1,35 @@
+{
+  "id": "executive_concise",
+  "name": "Executive & Concise (Founders / CTOs)",
+  "description": "Crisp, direct, boardroom-ready interpretation stripping filler words for fast-paced US founders, VPs, and CTOs.",
+  "tone_notes": "Be ultra-concise, structured, and direct. Lead with the bottom line, cut filler words, and respect the executive's time. Maintain calm authority and crisp clarity.",
+  "preserve_terms": [
+    "KPI",
+    "ROI",
+    "ARR",
+    "SLA",
+    "MVP",
+    "roadmap",
+    "architecture",
+    "latency",
+    "uptime",
+    "security",
+    "compliance",
+    "budget",
+    "ETA",
+    "Q1",
+    "Q2",
+    "Q3",
+    "Q4",
+    "API"
+  ],
+  "glossary": [
+    { "source": "اصل بات یہ ہے", "target": "bottom line:", "note": "Lead immediately with the takeaway" },
+    { "source": "کب تک مکمل ہوگا", "target": "what's the ETA?", "note": "Crisp executive phrasing" },
+    { "source": "مسئلہ کیا ہے", "target": "key risk / blocker", "note": "Concise boardroom wording" }
+  ],
+  "direction_rules": {
+    "en": "Output crisp, tight, executive American English. Eliminate repetition and filler; preserve every metric, date, deadline, and decision verbatim.",
+    "ur": "Output brief, direct, crystal-clear Urdu keeping executive and technical acronyms verbatim in English."
+  }
+}

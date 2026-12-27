@@ -55,3 +55,21 @@ def test_profile_store_blocks_path_traversal(tmp_path: Path):
         )
     with pytest.raises(ValueError):
         store.delete_profile("foo/bar")
+
+
+def test_all_shipped_profiles_load_cleanly():
+    repo_profiles = Path(__file__).resolve().parent.parent / "profiles"
+    store = ProfileStore(repo_profiles)
+    ids = {p.id for p in store.list_profiles()}
+    expected = {
+        "default_client_call",
+        "tech_meeting",
+        "client_hunting_energetic",
+        "sales_closing",
+        "friendly_rapport",
+        "executive_concise",
+    }
+    assert expected.issubset(ids)
+    hunting_prompt = store.build_system_instruction("client_hunting_energetic", "en")
+    assert "ROI" in hunting_prompt
+    assert "energetic" in hunting_prompt.lower()

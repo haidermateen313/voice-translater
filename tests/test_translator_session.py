@@ -110,9 +110,12 @@ async def test_session_filters_silence_chunks_and_arms_ttfa_on_audible_audio():
     now[0] = 10.45
     await asyncio.sleep(0.02)
 
-    # Only the audible chunk should be emitted, carrying TTFA measured from send_audio.
+    # Only the audible chunk should be emitted, with 3ms fade-in ramp and TTFA measured.
     assert len(received) == 1
-    assert received[0].audio_24k == audible_250ms
+    assert received[0].audio_24k is not None
+    assert len(received[0].audio_24k) == len(audible_250ms)
+    assert received[0].audio_24k[:2] == b"\x00\x00"  # starts smoothly from 0 (fade-in)
+    assert received[0].audio_24k[200:] == audible_250ms[200:]  # full amplitude after fade-in
     assert received[0].ttfa_ms == pytest.approx(350.0, abs=1.0)
     await session.close()
 
@@ -305,6 +308,47 @@ async def test_session_receive_loop_survives_multi_turn_exit():
     await asyncio.sleep(0.03)
     assert [o.output_transcript for o in received] == ["Turn 1", "Turn 2"]
     assert sess.is_running is True
+    await sess.close()
+
+
+@pytest.mark.asyncio
+async def test_session_hysteresis_noise_gate_kills_comfort_hiss_keeps_soft_tail():
+    now = [0.0]
+    received: list[TranslationOutput] = []
+
+    async def on_output(out: TranslationOutput) -> None:
+        received.append(out)
+
+    dither_rms40 = (b"\x28\x00") * 6000   # int16=40 (< 85 open, < 50 hold) -> dropped when closed
+    speech_rms200 = (b"\xc8\x00") * 6000  # int16=200 (>= 85 open) -> opens gate w/ fade-in
+    tail_rms60 = (b"\x3c\x00") * 6000     # int16=60 (>= 50 hold) -> kept smoothly!
+    driver = FakeDriver(
+        outputs=[
+            TranslationOutput(audio_24k=dither_rms40),
+            TranslationOutput(audio_24k=speech_rms200),
+            TranslationOutput(audio_24k=tail_rms60),
+            TranslationOutput(audio_24k=dither_rms40),
+        ]
+    )
+    sess = TranslatorSession(
+        session_id="s-gate",
+        model="gemini-4-live-translate",
+        target_lang="en",
+        echo_target_language=False,
+        voice_name="auto",
+        system_instruction=None,
+        driver=driver,
+        on_output=on_output,
+        silence_rms_threshold=85.0,
+        silence_hold_rms_threshold=50.0,
+        silence_hang_seconds=0.05,
+        clock=lambda: now[0],
+    )
+    await sess.start()
+    await asyncio.sleep(0.03)
+    # Chunk 0 (RMS 40 before speech) dropped; chunks 1 (200) & 2 (60 soft tail) kept;
+    # chunk 3 (40 inside hang window) still kept softly.
+    assert len(received) == 3
     await sess.close()
 
 

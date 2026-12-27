@@ -1,20 +1,22 @@
-"""2-peer translation room manager with per-direction locking, preroll, ducking, and resilience."""
+"""2-peer translation room manager with Host controls, noise-gated ducking, preroll, and resilience."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from backend.audio_pipeline import (
     BoundedAudioRingBuffer,
     StatefulResampler,
+    apply_fade_int16,
     int16_pcm_rms,
     mix_ducked_pcm,
 )
@@ -38,15 +40,16 @@ DriverFactory = Callable[[], TranslatorDriver]
 
 
 class PeerConfig(BaseModel):
-    """Per-peer language, voice, profile, and ducking preferences."""
+    """Per-peer language, voice, profile, role, and ducking preferences."""
 
     peer_id: str
     display_name: str = ""
+    role: Literal["host", "guest"] = "guest"
     hear_language: str = "en"
     voice: str = "auto"
     profile_id: str = "default_client_call"
     ducking_enabled: bool = False
-    ducking_gain: float = Field(default=0.12, ge=0.0, le=1.0)
+    ducking_gain: float = Field(default=0.0, ge=0.0, le=1.0)
     speaking_language_hint: str = "auto"
 
 
@@ -56,14 +59,27 @@ class RoomState:
 
     room_id: str
     generation: int = 0
+    host_token: str | None = None
+    default_host_hear_language: str = "ur"
+    default_guest_hear_language: str = "en"
+    room_profile_id: str = "default_client_call"
+    room_voice: str = "auto"
+    room_vad_silence_duration_ms: int | None = None
+    room_ducking_enabled: bool = False
+    room_ducking_gain: float = 0.0
+    host_configured: bool = False
+
     peers: dict[str, PeerConfig] = field(default_factory=dict)
     pending_peers: dict[str, tuple[PeerConfig, float]] = field(default_factory=dict)
     sessions: dict[tuple[str, str], TranslatorSession] = field(default_factory=dict)
     session_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
     outbound_buffers: dict[str, BoundedAudioRingBuffer] = field(default_factory=dict)
     duck_buffers: dict[str, bytearray] = field(default_factory=dict)
+    duck_carry: dict[str, bytes] = field(default_factory=dict)
+    duck_resamplers: dict[str, StatefulResampler] = field(default_factory=dict)
     preroll_buffers: dict[tuple[str, str], deque[bytes]] = field(default_factory=dict)
     passthrough_resamplers: dict[tuple[str, str], StatefulResampler] = field(default_factory=dict)
+    speech_streak: dict[str, int] = field(default_factory=dict)
     transport: RoomTransport | None = None
     active_speaker_id: str | None = None
     active_speaker_until: float = 0.0
@@ -71,6 +87,7 @@ class RoomState:
     pop_counters: dict[str, int] = field(default_factory=dict)
     prewarm_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     swap_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    caption_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     last_errors: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     reconnect_after: dict[tuple[str, str], float] = field(default_factory=dict)
     last_error_key_ts: dict[tuple[str, str, str], float] = field(default_factory=dict)
@@ -78,7 +95,7 @@ class RoomState:
 
 
 class RoomManager:
-    """Coordinates bidirectional A<->B translation sessions and outbound audio buffers."""
+    """Coordinates bidirectional A<->B translation sessions, Host controls, and audio buffers."""
 
     def __init__(
         self,
@@ -89,6 +106,7 @@ class RoomManager:
         *,
         speech_rms_threshold: float | None = None,
         speaker_hold_seconds: float = 1.2,
+        speech_onset_frames: int = 2,
         pending_peer_ttl_seconds: float = 120.0,
         idle_check_interval_seconds: float = 5.0,
         clock: Callable[[], float] = time.monotonic,
@@ -105,6 +123,7 @@ class RoomManager:
             else float(settings.speech_rms_threshold)
         )
         self.speaker_hold_seconds = speaker_hold_seconds
+        self.speech_onset_frames = max(1, int(speech_onset_frames))
         self.pending_peer_ttl_seconds = pending_peer_ttl_seconds
         self.idle_check_interval_seconds = idle_check_interval_seconds
         self._clock = clock
@@ -119,9 +138,17 @@ class RoomManager:
         if room is None:
             if len(self._rooms) >= self.settings.max_rooms:
                 raise RuntimeError(f"Maximum room limit ({self.settings.max_rooms}) reached.")
-            room = RoomState(room_id=room_id)
+            room = RoomState(
+                room_id=room_id,
+                room_ducking_gain=float(self.settings.default_ducking_level),
+                room_ducking_enabled=float(self.settings.default_ducking_level) > 0.0,
+            )
             self._rooms[room_id] = room
         return room
+
+    def get_host_token(self, room_id: str) -> str | None:
+        room = self._rooms.get(room_id)
+        return room.host_token if room is not None else None
 
     def attach_transport(self, room_id: str, transport: RoomTransport) -> None:
         room = self.get_or_create_room(room_id)
@@ -163,13 +190,39 @@ class RoomManager:
             room.duck_buffers[peer_id] = buf
         return buf
 
-    def _push_duck_audio(self, room: RoomState, target_peer_id: str, pcm_16k: bytes) -> None:
-        """Append raw 16kHz int16 PCM into a bounded byte FIFO (~400ms cap)."""
-        aligned = pcm_16k[:-1] if (len(pcm_16k) & 1) else pcm_16k
-        if not aligned:
+    def _clear_duck_state(self, room: RoomState, peer_id: str) -> None:
+        buf = room.duck_buffers.get(peer_id)
+        if buf is not None:
+            buf.clear()
+        room.duck_carry.pop(peer_id, None)
+        res = room.duck_resamplers.get(peer_id)
+        if res is not None:
+            res.reset()
+
+    def _push_duck_audio(
+        self,
+        room: RoomState,
+        target_peer_id: str,
+        pcm_16k: bytes,
+        *,
+        is_speech: bool,
+    ) -> None:
+        """Append noise-gated raw 16kHz int16 PCM (with odd-byte carry & 3ms fade)."""
+        if not is_speech:
             return
+        carry = room.duck_carry.get(target_peer_id, b"")
+        chunk = carry + pcm_16k
+        if len(chunk) & 1:
+            room.duck_carry[target_peer_id] = chunk[-1:]
+            chunk = chunk[:-1]
+        else:
+            room.duck_carry[target_peer_id] = b""
+        if not chunk:
+            return
+        # Apply gentle 3 ms edge fade (48 samples @ 16kHz) so gated raw voice never pops.
+        gated = apply_fade_int16(chunk, fade_in_samples=24, fade_out_samples=24)
         buf = self._ensure_duck_buffer(room, target_peer_id)
-        buf.extend(aligned)
+        buf.extend(gated)
         max_bytes = self._input_frame_bytes() * 20
         if len(buf) > max_bytes:
             excess = len(buf) - max_bytes
@@ -178,7 +231,6 @@ class RoomManager:
             del buf[:excess]
 
     def _pop_duck_frame(self, room: RoomState, target_peer_id: str) -> bytes:
-        """Pop a full 16kHz frame from the ducking FIFO (avoid partial 10ms chop)."""
         buf = room.duck_buffers.get(target_peer_id)
         if not buf:
             return b""
@@ -192,7 +244,6 @@ class RoomManager:
     def _ensure_preroll(self, room: RoomState, key: tuple[str, str]) -> deque[bytes]:
         dq = room.preroll_buffers.get(key)
         if dq is None:
-            # ~300ms of 20ms frames so cold-start connects never clip the first syllable.
             dq = deque(maxlen=15)
             room.preroll_buffers[key] = dq
         return dq
@@ -214,10 +265,29 @@ class RoomManager:
             return None
         return max(room.last_errors.values(), key=lambda e: e.get("ts", 0.0))
 
+    def _apply_role_defaults(self, room: RoomState, config: PeerConfig) -> PeerConfig:
+        if config.role == "host":
+            if room.host_token is None:
+                room.host_token = secrets.token_urlsafe(16)
+            return config
+        # Guest inherits Host's configured room defaults when available.
+        if room.host_configured:
+            return config.model_copy(
+                update={
+                    "hear_language": room.default_guest_hear_language,
+                    "profile_id": room.room_profile_id,
+                    "voice": room.room_voice,
+                    "ducking_enabled": room.room_ducking_enabled,
+                    "ducking_gain": room.room_ducking_gain,
+                }
+            )
+        return config
+
     def stage_peer(self, room_id: str, config: PeerConfig) -> PeerConfig:
         """Stage a peer config from `/api/token` without activating routing yet."""
         room = self.get_or_create_room(room_id)
         self._purge_expired_pending(room)
+        config = self._apply_role_defaults(room, config)
         if config.peer_id in room.peers:
             room.peers[config.peer_id] = config
             room.pending_peers.pop(config.peer_id, None)
@@ -266,6 +336,7 @@ class RoomManager:
         """Register or refresh an active peer in a room."""
         room = self.get_or_create_room(room_id)
         self._purge_expired_pending(room)
+        config = self._apply_role_defaults(room, config)
         if config.peer_id not in room.peers and len(room.peers) >= self.settings.max_peers_per_room:
             logger.warning(
                 "Room %s rejected peer %s: max_peers_per_room=%d reached.",
@@ -343,11 +414,13 @@ class RoomManager:
         room.peers.pop(peer_id, None)
         room.pending_peers.pop(peer_id, None)
         room.outbound_buffers.pop(peer_id, None)
-        room.duck_buffers.pop(peer_id, None)
         room.pop_counters.pop(peer_id, None)
-        # Clear sender's raw audio queued for the opposite peer's ducking.
+        room.speech_streak.pop(peer_id, None)
+        self._clear_duck_state(room, peer_id)
+        room.duck_buffers.pop(peer_id, None)
+        room.duck_resamplers.pop(peer_id, None)
         for other_id in list(room.duck_buffers.keys()):
-            room.duck_buffers[other_id].clear()
+            self._clear_duck_state(room, other_id)
         if room.active_speaker_id == peer_id:
             room.active_speaker_id = None
             room.active_speaker_until = 0.0
@@ -374,6 +447,7 @@ class RoomManager:
         if not room.peers and not room.pending_peers:
             await self._cancel_and_await_tasks(room.prewarm_tasks)
             await self._cancel_and_await_tasks(room.swap_tasks)
+            await self._cancel_and_await_tasks(room.caption_tasks)
             self._rooms.pop(room_id, None)
             return
 
@@ -399,6 +473,139 @@ class RoomManager:
                     await session.close()
                 except Exception:
                     pass
+
+    async def update_room_controls(self, room_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        """Host master controls updating room defaults, both peers, VAD speed, and mix %."""
+        room = self.get_or_create_room(room_id)
+        room.host_configured = True
+        swap_all = False
+
+        if "host_hear_language" in updates and updates["host_hear_language"] is not None:
+            lang = str(updates["host_hear_language"]).strip().lower()
+            if not lang or lang == "auto":
+                raise ValueError("host_hear_language must be a concrete language code, not 'auto'.")
+            if lang != room.default_host_hear_language:
+                swap_all = True
+            room.default_host_hear_language = lang
+            for pid, cfg in list(room.peers.items()):
+                if cfg.role == "host":
+                    room.peers[pid] = cfg.model_copy(update={"hear_language": lang})
+            for pid, (cfg, ts) in list(room.pending_peers.items()):
+                if cfg.role == "host":
+                    room.pending_peers[pid] = (cfg.model_copy(update={"hear_language": lang}), ts)
+
+        if "guest_hear_language" in updates and updates["guest_hear_language"] is not None:
+            lang = str(updates["guest_hear_language"]).strip().lower()
+            if not lang or lang == "auto":
+                raise ValueError("guest_hear_language must be a concrete language code, not 'auto'.")
+            if lang != room.default_guest_hear_language:
+                swap_all = True
+            room.default_guest_hear_language = lang
+            for pid, cfg in list(room.peers.items()):
+                if cfg.role == "guest":
+                    room.peers[pid] = cfg.model_copy(update={"hear_language": lang})
+            for pid, (cfg, ts) in list(room.pending_peers.items()):
+                if cfg.role == "guest":
+                    room.pending_peers[pid] = (cfg.model_copy(update={"hear_language": lang}), ts)
+
+        if "profile_id" in updates and updates["profile_id"] is not None:
+            prof = str(updates["profile_id"]).strip()
+            if prof != room.room_profile_id:
+                swap_all = True
+            room.room_profile_id = prof
+            for pid, cfg in list(room.peers.items()):
+                room.peers[pid] = cfg.model_copy(update={"profile_id": prof})
+            for pid, (cfg, ts) in list(room.pending_peers.items()):
+                room.pending_peers[pid] = (cfg.model_copy(update={"profile_id": prof}), ts)
+
+        if "voice" in updates and updates["voice"] is not None:
+            voice = str(updates["voice"]).strip()
+            if voice != room.room_voice:
+                swap_all = True
+            room.room_voice = voice
+            for pid, cfg in list(room.peers.items()):
+                room.peers[pid] = cfg.model_copy(update={"voice": voice})
+            for pid, (cfg, ts) in list(room.pending_peers.items()):
+                room.pending_peers[pid] = (cfg.model_copy(update={"voice": voice}), ts)
+
+        if "vad_silence_duration_ms" in updates and updates["vad_silence_duration_ms"] is not None:
+            vad_ms = int(updates["vad_silence_duration_ms"])
+            if vad_ms < 100 or vad_ms > 2000:
+                raise ValueError("vad_silence_duration_ms must be between 100 and 2000.")
+            if vad_ms != room.room_vad_silence_duration_ms:
+                swap_all = True
+            room.room_vad_silence_duration_ms = vad_ms
+
+        ducking_changed = False
+        if "ducking_gain" in updates and updates["ducking_gain"] is not None:
+            gain = max(0.0, min(0.5, float(updates["ducking_gain"])))
+            room.room_ducking_gain = gain
+            if "ducking_enabled" not in updates or updates["ducking_enabled"] is None:
+                room.room_ducking_enabled = gain > 0.0
+            ducking_changed = True
+        if "ducking_enabled" in updates and updates["ducking_enabled"] is not None:
+            enabled = bool(updates["ducking_enabled"])
+            room.room_ducking_enabled = enabled
+            if not enabled:
+                room.room_ducking_gain = 0.0
+            ducking_changed = True
+
+        if ducking_changed:
+            for pid, cfg in list(room.peers.items()):
+                room.peers[pid] = cfg.model_copy(
+                    update={
+                        "ducking_enabled": room.room_ducking_enabled,
+                        "ducking_gain": room.room_ducking_gain,
+                    }
+                )
+                if not room.room_ducking_enabled:
+                    self._clear_duck_state(room, pid)
+                if room.transport is not None:
+                    try:
+                        await room.transport.set_ducking(
+                            pid,
+                            room.room_ducking_enabled,
+                            room.room_ducking_gain,
+                        )
+                    except Exception:
+                        pass
+            for pid, (cfg, ts) in list(room.pending_peers.items()):
+                room.pending_peers[pid] = (
+                    cfg.model_copy(
+                        update={
+                            "ducking_enabled": room.room_ducking_enabled,
+                            "ducking_gain": room.room_ducking_gain,
+                        }
+                    ),
+                    ts,
+                )
+
+        if swap_all:
+            # Clear terminal 1007 cooldowns on explicit Host update
+            for key, err in list(room.last_errors.items()):
+                if err.get("code") == "invalid_config_1007":
+                    room.reconnect_after.pop(key, None)
+
+            if self.is_concrete_same_language(room_id):
+                await self._close_all_room_sessions(room)
+                for buf in room.outbound_buffers.values():
+                    buf.clear()
+                for pid in list(room.duck_buffers.keys()):
+                    self._clear_duck_state(room, pid)
+            else:
+                for sender_id, target_id in list(room.sessions.keys()):
+                    try:
+                        await self._swap_session(room, sender_id, target_id, reason="host_controls")
+                    except Exception as exc:
+                        await self._handle_session_error(room, sender_id, target_id, str(exc))
+
+        state = self.get_room_state(room_id)
+        if room.transport is not None:
+            try:
+                await room.transport.send_control_state(state)
+            except Exception:
+                pass
+        return state
 
     async def update_peer_config(
         self,
@@ -453,12 +660,9 @@ class RoomManager:
         )
 
         if ducking_changed and not merged.ducking_enabled:
-            buf = room.duck_buffers.get(peer_id)
-            if buf is not None:
-                buf.clear()
+            self._clear_duck_state(room, peer_id)
 
         if swap_needed:
-            # Clear terminal 1007 cooldowns when user explicitly updates config.
             for key in [k for k in list(room.reconnect_after.keys()) if k[1] == peer_id]:
                 last_err = room.last_errors.get(key)
                 if last_err and last_err.get("code") == "invalid_config_1007":
@@ -468,8 +672,8 @@ class RoomManager:
                 await self._close_all_room_sessions(room)
                 for buf in room.outbound_buffers.values():
                     buf.clear()
-                for dbuf in room.duck_buffers.values():
-                    dbuf.clear()
+                for pid in list(room.duck_buffers.keys()):
+                    self._clear_duck_state(room, pid)
             else:
                 keys_to_swap = [key for key in list(room.sessions.keys()) if key[1] == peer_id]
                 for sender_id, target_id in keys_to_swap:
@@ -509,13 +713,13 @@ class RoomManager:
         return langs[0] == langs[1]
 
     def _opposite_peer_id(self, room: RoomState, sender_peer_id: str) -> str | None:
-        # Strictly consider ONLY active LiveKit-connected peers (`room.peers`).
         for pid in room.peers:
             if pid != sender_peer_id:
                 return pid
         return None
 
     def get_room_state(self, room_id: str) -> dict[str, Any]:
+        """Return public room snapshot (NEVER exposes `host_token`)."""
         room = self._rooms.get(room_id)
         if room is None:
             return {
@@ -528,6 +732,13 @@ class RoomManager:
                 "active_speaker_id": None,
                 "active_sessions": [],
                 "status_alert": None,
+                "default_host_hear_language": "ur",
+                "default_guest_hear_language": "en",
+                "profile_id": "default_client_call",
+                "voice": "auto",
+                "vad_silence_duration_ms": self.settings.vad_silence_duration_ms,
+                "ducking_enabled": float(self.settings.default_ducking_level) > 0.0,
+                "ducking_gain": float(self.settings.default_ducking_level),
             }
         self._purge_expired_pending(room)
         return {
@@ -540,6 +751,17 @@ class RoomManager:
             "last_swap_mode": room.last_swap_mode,
             "active_speaker_id": room.active_speaker_id,
             "status_alert": self._latest_status_alert(room),
+            "default_host_hear_language": room.default_host_hear_language,
+            "default_guest_hear_language": room.default_guest_hear_language,
+            "profile_id": room.room_profile_id,
+            "voice": room.room_voice,
+            "vad_silence_duration_ms": (
+                room.room_vad_silence_duration_ms
+                if room.room_vad_silence_duration_ms is not None
+                else self.settings.vad_silence_duration_ms
+            ),
+            "ducking_enabled": room.room_ducking_enabled,
+            "ducking_gain": room.room_ducking_gain,
             "active_sessions": [
                 {
                     "sender_peer_id": s_id,
@@ -676,6 +898,11 @@ class RoomManager:
             target_peer.profile_id,
             target_lang,
         )
+        vad_silence_ms = (
+            room.room_vad_silence_duration_ms
+            if room.room_vad_silence_duration_ms is not None
+            else self.settings.vad_silence_duration_ms
+        )
         key = (sender_id, target_id)
         session_ref: list[TranslatorSession | None] = [None]
 
@@ -728,8 +955,8 @@ class RoomManager:
                         "target_lang": target_lang,
                     }
                     task = asyncio.create_task(self._emit_caption_bg(room, payload))
-                    room.swap_tasks.add(task)
-                    task.add_done_callback(room.swap_tasks.discard)
+                    room.caption_tasks.add(task)
+                    task.add_done_callback(room.caption_tasks.discard)
             if out.go_away:
                 task = asyncio.create_task(
                     self._swap_session(room, sender_id, target_id, reason="go_away")
@@ -759,7 +986,7 @@ class RoomManager:
             vad_start_sensitivity=self.settings.vad_start_sensitivity,
             vad_end_sensitivity=self.settings.vad_end_sensitivity,
             vad_prefix_padding_ms=self.settings.vad_prefix_padding_ms,
-            vad_silence_duration_ms=self.settings.vad_silence_duration_ms,
+            vad_silence_duration_ms=vad_silence_ms,
             clock=self._clock,
         )
         session_ref[0] = sess
@@ -799,10 +1026,6 @@ class RoomManager:
                     if isinstance(exc, asyncio.CancelledError):
                         raise
                     if is_rate_limit_error(exc):
-                        logger.warning(
-                            "blue_green standby hit 429 in room %s; aborting swap with cooldown.",
-                            room.room_id,
-                        )
                         room.last_swap_mode = "hard_swap"
                         self.telemetry.record_swap(
                             mode="hard_swap",
@@ -817,7 +1040,6 @@ class RoomManager:
                     )
                     raise
 
-                # Re-validate after awaiting network connect
                 if (
                     self._rooms.get(room.room_id) is not room
                     or room.generation != gen
@@ -841,7 +1063,6 @@ class RoomManager:
                 await self._emit_recovered(room, sender_id, target_id)
                 return candidate
 
-            # hard_swap (break-before-make) or initial open
             if old_session is not None:
                 room.sessions.pop(key, None)
                 await old_session.close()
@@ -903,6 +1124,8 @@ class RoomManager:
         sender_peer_id: str,
         target_peer_id: str,
         pcm_16k: bytes,
+        *,
+        is_speech: bool,
     ) -> None:
         key = (sender_peer_id, target_peer_id)
         session = room.sessions.get(key)
@@ -934,11 +1157,10 @@ class RoomManager:
                 return
             if session is None:
                 return
-            # Flush preroll frames so the first syllable isn't clipped on cold start.
             frames = list(preroll)
             preroll.clear()
             for chunk in frames:
-                sent = await session.send_audio(chunk)
+                sent = await session.send_audio(chunk, is_speech=is_speech)
                 if not sent and not session.is_running:
                     if room.sessions.get(key) is session:
                         room.sessions.pop(key, None)
@@ -949,7 +1171,7 @@ class RoomManager:
                     return
             return
 
-        sent = await session.send_audio(pcm_16k)
+        sent = await session.send_audio(pcm_16k, is_speech=is_speech)
         if not sent and not session.is_running:
             if room.sessions.get(key) is session:
                 room.sessions.pop(key, None)
@@ -974,7 +1196,7 @@ class RoomManager:
         if target_peer_id is None:
             return
 
-        # Concrete same-language passthrough (never on 'auto'): skip duck buffer to prevent 1.12x clip!
+        # Concrete same-language passthrough: skip duck buffer to prevent 1.12x clipping.
         if self.is_concrete_same_language(room_id):
             key = (sender_peer_id, target_peer_id)
             resampler = room.passthrough_resamplers.get(key)
@@ -988,7 +1210,6 @@ class RoomManager:
             self._ensure_outbound_buffer(room, target_peer_id).push(pcm_24k)
             return
 
-        # Throttle idle-session sweep to once every ~5s instead of 50x/sec.
         now = self._clock()
         if (now - room.last_idle_check_ts) >= self.idle_check_interval_seconds:
             room.last_idle_check_ts = now
@@ -996,6 +1217,10 @@ class RoomManager:
 
         rms = int16_pcm_rms(pcm_16k)
         is_speech = rms >= self.speech_rms_threshold
+        streak = (room.speech_streak.get(sender_peer_id, 0) + 1) if is_speech else 0
+        room.speech_streak[sender_peer_id] = streak
+        speech_debounced = streak >= self.speech_onset_frames
+
         key = (sender_peer_id, target_peer_id)
         target_cfg = room.peers[target_peer_id]
 
@@ -1008,9 +1233,8 @@ class RoomManager:
                     return
 
             if room.active_speaker_id is None:
-                if not is_speech:
+                if not speech_debounced:
                     return
-                # Floor switching: close any other active direction first.
                 for other_key in [k for k in list(room.sessions.keys()) if k != key]:
                     old = room.sessions.pop(other_key, None)
                     if old is not None:
@@ -1020,21 +1244,21 @@ class RoomManager:
             elif is_speech:
                 room.active_speaker_until = now + self.speaker_hold_seconds
 
-            if target_cfg.ducking_enabled:
-                self._push_duck_audio(room, target_peer_id, pcm_16k)
-            await self._send_or_recover(room, sender_peer_id, target_peer_id, pcm_16k)
+            if target_cfg.ducking_enabled and target_cfg.ducking_gain > 0.0:
+                self._push_duck_audio(room, target_peer_id, pcm_16k, is_speech=is_speech)
+            await self._send_or_recover(room, sender_peer_id, target_peer_id, pcm_16k, is_speech=is_speech)
             return
 
         # full_duplex: allow parallel A->B and B->A sessions.
-        if target_cfg.ducking_enabled:
-            self._push_duck_audio(room, target_peer_id, pcm_16k)
+        if target_cfg.ducking_enabled and target_cfg.ducking_gain > 0.0:
+            self._push_duck_audio(room, target_peer_id, pcm_16k, is_speech=is_speech)
         session = room.sessions.get(key)
-        if (session is None or not session.is_running) and not is_speech:
+        if (session is None or not session.is_running) and not speech_debounced:
             return
-        await self._send_or_recover(room, sender_peer_id, target_peer_id, pcm_16k)
+        await self._send_or_recover(room, sender_peer_id, target_peer_id, pcm_16k, is_speech=is_speech)
 
     def pop_outbound_frame(self, room_id: str, target_peer_id: str) -> tuple[bytes, bool]:
-        """Pop one 20ms 24kHz mono int16 frame for `target_peer_id`, with optional ducking."""
+        """Pop one 20ms 24kHz mono int16 frame for `target_peer_id`, with gated ducking."""
         frame_bytes = (
             int(round(self.settings.output_sample_rate * self.settings.frame_ms / 1000.0)) * 2
         )
@@ -1049,15 +1273,23 @@ class RoomManager:
         frame, is_underrun = buf.pop_frame()
 
         target_cfg = room.peers.get(target_peer_id)
-        if target_cfg is not None and target_cfg.ducking_enabled:
+        if target_cfg is not None and target_cfg.ducking_enabled and target_cfg.ducking_gain > 0.0:
             raw_16k = self._pop_duck_frame(room, target_peer_id)
             if raw_16k:
+                resampler = room.duck_resamplers.get(target_peer_id)
+                if resampler is None:
+                    resampler = StatefulResampler(
+                        self.settings.input_sample_rate,
+                        self.settings.output_sample_rate,
+                    )
+                    room.duck_resamplers[target_peer_id] = resampler
                 frame = mix_ducked_pcm(
                     frame,
                     raw_16k,
                     duck_gain=target_cfg.ducking_gain,
                     translated_rate=self.settings.output_sample_rate,
                     raw_rate=self.settings.input_sample_rate,
+                    resampler=resampler,
                 )
 
         if is_underrun:
@@ -1084,13 +1316,17 @@ class RoomManager:
         room.generation += 1
         await self._cancel_and_await_tasks(room.prewarm_tasks)
         await self._cancel_and_await_tasks(room.swap_tasks)
+        await self._cancel_and_await_tasks(room.caption_tasks)
         await self._close_all_room_sessions(room)
         room.pending_peers.clear()
         room.peers.clear()
         room.outbound_buffers.clear()
         room.duck_buffers.clear()
+        room.duck_carry.clear()
+        room.duck_resamplers.clear()
         room.preroll_buffers.clear()
         room.passthrough_resamplers.clear()
+        room.speech_streak.clear()
         room.last_errors.clear()
         room.reconnect_after.clear()
         room.last_error_key_ts.clear()

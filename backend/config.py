@@ -70,8 +70,8 @@ class Settings(BaseSettings):
     vad_end_sensitivity: str = "HIGH"
     vad_prefix_padding_ms: int = Field(default=20, ge=0)
     vad_silence_duration_ms: int = Field(default=250, ge=0)
-    # Skip Gemini's continuous 250ms pure-silence output chunks below this RMS
-    gemini_silence_rms_threshold: float = Field(default=20.0, ge=0.0)
+    # Open hysteresis noise gate for Gemini comfort dithering (RMS ~20-60 -> pure silence)
+    gemini_silence_rms_threshold: float = Field(default=85.0, ge=0.0)
     # Speech energy threshold for gating idle reopen / half_duplex / activity clock
     speech_rms_threshold: float = Field(default=150.0, ge=0.0)
     # Pre-warm A->B and B->A sessions when the 2nd peer joins in full_duplex mode
@@ -98,14 +98,14 @@ class Settings(BaseSettings):
     # Lifecycle & audio pipeline
     idle_close_seconds: float = Field(default=90.0, gt=0.0)
     max_session_seconds: float = Field(default=3300.0, gt=0.0)
-    default_ducking_level: float = Field(default=0.12, ge=0.0, le=1.0)
+    default_ducking_level: float = Field(default=0.0, ge=0.0, le=1.0)
     bot_identity: str = "translator-bot"
 
     input_sample_rate: int = Field(default=16000, gt=0)
     output_sample_rate: int = Field(default=24000, gt=0)
     frame_ms: int = Field(default=20, gt=0)
-    # Keep prebuffer low (0ms) and max_buffer_ms ample (1200ms) for 250ms Gemini bursts.
-    prebuffer_ms: int = Field(default=0, ge=0)
+    # Keep prebuffer at 20ms (1 frame onset jitter cushion) and max_buffer_ms=1200ms for 250ms bursts.
+    prebuffer_ms: int = Field(default=20, ge=0)
     max_buffer_ms: int = Field(default=1200, gt=0)
 
     # Storage & logging

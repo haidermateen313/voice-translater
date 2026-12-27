@@ -7,6 +7,7 @@ import numpy as np
 from backend.audio_pipeline import (
     BoundedAudioRingBuffer,
     PcmFrameChunker,
+    StatefulResampler,
     int16_pcm_rms,
     mix_ducked_pcm,
     resample_pcm_int16,
@@ -107,15 +108,16 @@ def test_bounded_ring_buffer_stays_primed_across_empty_gaps():
     assert u3 is False
     assert f3 == b"\x22\x00" * 480
 
-    # Partial frame (< 960 bytes): tick 1 is underrun, tick 2 zero-pads and flushes tail!
-    ring.push(b"\x33\x00" * 100)
-    _, u_partial = ring.pop_frame()
-    assert u_partial is True
-    assert ring.underrun_count == 1
+    # Partial frame (< 960 bytes) flushes IMMEDIATELY with 2.5ms fade-out (zero hole, no underrun!).
+    ring.push(b"\x33\x10" * 100)
     flushed_tail, u_flushed = ring.pop_frame()
     assert u_flushed is False
     assert len(flushed_tail) == 960
     assert ring.buffered_bytes == 0
+    # Verify tail faded down to zero rather than abrupt hard step
+    tail_arr = np.frombuffer(flushed_tail, dtype=np.int16)
+    assert tail_arr[99] < tail_arr[0]
+    assert int(tail_arr[-1]) == 0
 
 
 def test_bounded_ring_buffer_odd_byte_carry_and_12000_tail():
@@ -130,19 +132,33 @@ def test_bounded_ring_buffer_odd_byte_carry_and_12000_tail():
 
     # Gemini 250ms chunk = 12,000 B = 12 full 960 B frames + 480 B stranded tail.
     ring.clear()
-    ring.push(b"\x10\x00" * 6000)
+    ring.push(b"\x10\x10" * 6000)
     for _ in range(12):
         f, u = ring.pop_frame()
         assert len(f) == 960 and not u
     assert ring.buffered_bytes == 480
-    # Tick 1: partial underrun; Tick 2: tail zero-padded & flushed cleanly (no infinite 50/s underruns!).
-    _, u1 = ring.pop_frame()
-    assert u1 is True
-    f_tail, u2 = ring.pop_frame()
-    assert u2 is False and len(f_tail) == 960
+    # Zero-hole immediate faded flush (NO preceding 20ms zero hole, NO underrun spike!).
+    f_tail, u_tail = ring.pop_frame()
+    assert u_tail is False and len(f_tail) == 960
     assert ring.buffered_bytes == 0
-    _, u3 = ring.pop_frame()
-    assert u3 is False
+    arr = np.frombuffer(f_tail, dtype=np.int16)
+    assert int(arr[239]) == 0  # faded down cleanly before zero-padding
+    assert ring.underrun_count == 0
+
+
+def test_stateful_resampler_phase_continuity_across_chunks():
+    resampler = StatefulResampler(16000, 24000)
+    # Continuous 440 Hz sine wave split into 20ms (320-sample) chunks @ 16kHz
+    n = 320 * 4
+    t = np.arange(n, dtype=np.float32) / 16000.0
+    full = np.clip(np.rint(12000.0 * np.sin(2.0 * np.pi * 440.0 * t)), -32768, 32767).astype(np.int16)
+    chunks_out = [np.frombuffer(resampler.process(full[i : i + 320].tobytes()), dtype=np.int16) for i in range(0, n, 320)]
+    joined = np.concatenate(chunks_out).astype(np.float32)
+    # Compare derivative at chunk boundaries vs interior -> no giant jump / flat duplicate sample.
+    diffs = np.abs(np.diff(joined))
+    assert float(np.max(diffs)) < 1600.0
+    # Verify non-duplicate smooth transition across chunk 0 -> chunk 1 boundary
+    assert joined[len(chunks_out[0])] != joined[len(chunks_out[0]) - 1]
 
 
 def test_mix_ducked_pcm_and_resample():

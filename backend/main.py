@@ -12,7 +12,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
@@ -41,6 +41,14 @@ _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}\Z")
 _TOKEN_RATE_LIMIT_MAX = 20
 _TOKEN_RATE_LIMIT_WINDOW_S = 60.0
 _RATE_LIMIT_MAX_KEYS = 2048
+
+MIX_PRESETS: list[int] = [0, 1, 5, 10, 12]
+LATENCY_PRESETS: list[dict[str, Any]] = [
+    {"id": "instant", "label": "Instant", "ms": 150},
+    {"id": "fast", "label": "Fast", "ms": 250},
+    {"id": "balanced", "label": "Balanced", "ms": 400},
+    {"id": "patient", "label": "Patient", "ms": 650},
+]
 
 
 class _SlidingWindowRateLimiter:
@@ -92,13 +100,26 @@ class TokenRequest(BaseModel):
     room_id: str = Field(min_length=1, max_length=64)
     display_name: str = Field(default="Guest", min_length=1, max_length=64)
     peer_id: str | None = Field(default=None, max_length=64)
+    role: Literal["host", "guest"] = "host"
     hear_language: str = Field(default="en", min_length=2, max_length=12)
     voice: str = Field(default="auto", min_length=1, max_length=32)
     profile_id: str = Field(default="default_client_call", min_length=1, max_length=64)
     ducking_enabled: bool = False
-    ducking_gain: float | None = Field(default=None, ge=0.0, le=1.0)
+    ducking_gain: float | None = Field(default=None, ge=0.0, le=0.5)
     speaking_language_hint: str = Field(default="auto", min_length=2, max_length=12)
     access_code: str | None = None
+
+
+class HostControlsRequest(BaseModel):
+    host_hear_language: str | None = None
+    guest_hear_language: str | None = None
+    profile_id: str | None = None
+    voice: str | None = None
+    ducking_enabled: bool | None = None
+    ducking_gain: float | None = Field(default=None, ge=0.0, le=0.5)
+    vad_silence_duration_ms: int | None = Field(default=None, ge=100, le=2000)
+    access_code: str | None = None
+    host_token: str | None = None
 
 
 class RoomConfigUpdateRequest(BaseModel):
@@ -264,6 +285,14 @@ def create_app(
             "note": "'auto' omits speech_config for default instant voice replication.",
         }
 
+    @app.get("/api/presets")
+    async def list_presets() -> dict[str, Any]:
+        return {
+            "mix_presets": MIX_PRESETS,
+            "latency_presets": LATENCY_PRESETS,
+            "default_vad_silence_duration_ms": cfg.vad_silence_duration_ms,
+        }
+
     @app.get("/api/profiles")
     async def list_profiles() -> dict[str, Any]:
         items = [p.model_dump() for p in profiles.list_profiles()]
@@ -360,6 +389,7 @@ def create_app(
         peer_config = PeerConfig(
             peer_id=peer_id,
             display_name=payload.display_name.strip(),
+            role=payload.role,
             hear_language=hear_lang,
             voice=voice,
             profile_id=profile_id,
@@ -388,17 +418,23 @@ def create_app(
         bot_status = await bridge.ensure_room(room_id)
         public_livekit_url = getattr(cfg, "livekit_public_url", "").strip() or cfg.livekit_url
 
-        return {
+        response: dict[str, Any] = {
             "token": token,
             "livekit_url": public_livekit_url,
             "room_id": room_id,
             "peer_id": peer_id,
+            "role": payload.role,
             "bot_identity": cfg.bot_identity,
             "expected_audio_track": f"to:{peer_id}",
             "bot_status": bot_status,
             "duplex_mode": cfg.duplex_mode,
             "swap_mode": cfg.swap_mode,
         }
+        if payload.role == "host" and hasattr(manager, "get_host_token"):
+            host_token = manager.get_host_token(room_id)
+            if host_token:
+                response["host_token"] = host_token
+        return response
 
     @app.get("/api/room/{room_id}/state", dependencies=[Depends(require_access_code)])
     async def get_room_state(room_id: str) -> dict[str, Any]:
@@ -458,6 +494,71 @@ def create_app(
 
         # RoomManager.update_peer_config already broadcasts via attached RoomTransport;
         # only invoke bridge fallback when no transport is attached (avoids duplicate lk.control).
+        room_obj = getattr(manager, "_rooms", {}).get(room_id)
+        if isinstance(state, dict) and (room_obj is None or room_obj.transport is None):
+            await bridge.broadcast_control_state(room_id, state)
+        return state
+
+    @app.post("/api/room/{room_id}/host-controls", dependencies=[Depends(require_access_code)])
+    async def update_host_controls(
+        room_id: str,
+        payload: HostControlsRequest,
+        x_host_token: str | None = Header(default=None, alias="X-Host-Token"),
+    ) -> dict[str, Any]:
+        if not _SAFE_ID_RE.match(room_id):
+            raise HTTPException(status_code=400, detail="Invalid room_id.")
+
+        expected_host_token = (
+            manager.get_host_token(room_id) if hasattr(manager, "get_host_token") else None
+        )
+        if expected_host_token:
+            provided = x_host_token or payload.host_token
+            if not provided or not hmac.compare_digest(
+                provided.encode("utf-8"), expected_host_token.encode("utf-8")
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Host token required to modify room controls.",
+                )
+
+        updates: dict[str, Any] = {}
+        for field in ("host_hear_language", "guest_hear_language"):
+            raw_lang = getattr(payload, field)
+            if raw_lang is not None:
+                lang = raw_lang.strip().lower()
+                if lang == "auto" or lang not in SUPPORTED_LANGUAGES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Unsupported or non-concrete {field}: {lang}",
+                    )
+                updates[field] = lang
+        if payload.voice is not None:
+            voice = payload.voice.strip()
+            if voice not in PREBUILT_VOICES:
+                raise HTTPException(status_code=400, detail=f"Unsupported voice: {voice}")
+            updates["voice"] = voice
+        if payload.profile_id is not None:
+            updates["profile_id"] = _validate_profile_exists(payload.profile_id)
+        if payload.ducking_enabled is not None:
+            updates["ducking_enabled"] = payload.ducking_enabled
+        if payload.ducking_gain is not None:
+            updates["ducking_gain"] = float(payload.ducking_gain)
+            if payload.ducking_enabled is None:
+                updates["ducking_enabled"] = float(payload.ducking_gain) > 0.0
+        if payload.vad_silence_duration_ms is not None:
+            updates["vad_silence_duration_ms"] = int(payload.vad_silence_duration_ms)
+
+        if not updates:
+            return manager.get_room_state(room_id)
+
+        try:
+            res = manager.update_room_controls(room_id, updates)
+            state = await res if asyncio.iscoroutine(res) else res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Room not found.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         room_obj = getattr(manager, "_rooms", {}).get(room_id)
         if isinstance(state, dict) and (room_obj is None or room_obj.transport is None):
             await bridge.broadcast_control_state(room_id, state)

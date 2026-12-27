@@ -318,6 +318,87 @@ def test_cors_allowlist_and_index_served(tmp_path: Path) -> None:
     assert "tapToHearBtn" in index.text
     assert "copyInviteBtn" in index.text
     assert "passthroughSwitchBtn" in index.text
+    assert "mixSegmented" in index.text
+    assert "latencySegmented" in index.text
+    assert "guestJoinCard" in index.text
+
+
+def test_presets_and_host_guest_role_controls(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    headers = {"X-Access-Code": TEST_ACCESS_CODE}
+
+    presets = client.get("/api/presets")
+    assert presets.status_code == 200
+    p_body = presets.json()
+    assert p_body["mix_presets"] == [0, 1, 5, 10, 12]
+    assert [p["ms"] for p in p_body["latency_presets"]] == [150, 250, 400, 650]
+
+    # Host mints token -> receives host_token
+    host_resp = client.post(
+        "/api/token",
+        json={
+            "room_id": "hunt-room",
+            "display_name": "Mateen",
+            "peer_id": "host-1",
+            "role": "host",
+            "hear_language": "ur",
+            "profile_id": "default_client_call",
+        },
+        headers=headers,
+    )
+    assert host_resp.status_code == 200
+    host_data = host_resp.json()
+    host_token = host_data.get("host_token")
+    assert host_token, "Host MUST receive host_token"
+
+    # Guest mints token -> NEVER receives host_token
+    guest_resp = client.post(
+        "/api/token",
+        json={
+            "room_id": "hunt-room",
+            "display_name": "USA Client",
+            "peer_id": "guest-1",
+            "role": "guest",
+            "hear_language": "en",
+            "profile_id": "default_client_call",
+        },
+        headers=headers,
+    )
+    assert guest_resp.status_code == 200
+    assert "host_token" not in guest_resp.json()
+
+    # Room state NEVER leaks host_token
+    st = client.get("/api/room/hunt-room/state", headers=headers)
+    assert st.status_code == 200
+    assert host_token not in st.text
+
+    # Unprivileged Guest attempt on /host-controls -> 403 Forbidden
+    guest_try = client.post(
+        "/api/room/hunt-room/host-controls",
+        json={"guest_hear_language": "ja", "vad_silence_duration_ms": 150},
+        headers=headers,
+    )
+    assert guest_try.status_code == 403
+
+    # Authorized Host updates guest language, mix %, and latency preset -> 200 OK
+    host_try = client.post(
+        "/api/room/hunt-room/host-controls",
+        json={
+            "host_hear_language": "ur",
+            "guest_hear_language": "en",
+            "ducking_enabled": True,
+            "ducking_gain": 0.05,
+            "vad_silence_duration_ms": 150,
+        },
+        headers={**headers, "X-Host-Token": host_token},
+    )
+    assert host_try.status_code == 200
+    updated = host_try.json()
+    assert updated["default_guest_hear_language"] == "en"
+    assert updated["vad_silence_duration_ms"] == 150
+    assert updated["ducking_enabled"] is True
+    assert updated["ducking_gain"] == 0.05
+    assert host_token not in host_try.text
 
 
 def test_livekit_bridge_exposes_send_status_and_broadcast_status() -> None:

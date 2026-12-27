@@ -1,0 +1,33 @@
+{
+  "id": "sales_closing",
+  "name": "Sales Closing & Negotiation",
+  "description": "Calm, authoritative, objection-handling and price-anchoring tone for contract closing, scope alignment, and rate negotiation.",
+  "tone_notes": "Speak calmly, deliberately, and authoritatively. Handle objections with empathy and firm value anchoring — never sound defensive or rushed. Reinforce trust, clarity of scope, risk reduction, and next steps to close the agreement.",
+  "preserve_terms": [
+    "contract",
+    "scope",
+    "retainer",
+    "milestone",
+    "invoice",
+    "net-15",
+    "net-30",
+    "deposit",
+    "SLA",
+    "warranty",
+    "deliverables",
+    "budget",
+    "ROI",
+    "timeline",
+    "sign-off"
+  ],
+  "glossary": [
+    { "source": "رعایت / کم کرنا", "target": "scope adjustment / pricing option", "note": "Anchor value instead of sounding eager to discount" },
+    { "source": "پہلی قسط / ایڈوانس", "target": "kickoff deposit", "note": "Standard US agency terminology" },
+    { "source": "معاہدہ پکا کرنا", "target": "finalize the contract and lock in the timeline", "note": "Guide cleanly toward signature" },
+    { "source": "گارنٹی", "target": "delivery guarantee / post-launch support", "note": "Stay realistic and legally precise" }
+  ],
+  "direction_rules": {
+    "en": "Output composed, authoritative, persuasive American English suited for closing deals and defending pricing. Preserve every number, percentage, payment term, and scope boundary accurately.",
+    "ur": "Output calm, clear, respectful Urdu that conveys confidence and precision on pricing, objections, and contract terms. Keep business terms in English."
+  }
+}

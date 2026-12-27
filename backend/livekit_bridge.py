@@ -17,9 +17,12 @@ Key guarantees:
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import datetime
+import hmac
 import json
 import logging
+import sys
 import time
 from typing import Any
 
@@ -488,7 +491,7 @@ class _RoomBot:
                 red=True,
             )
             try:
-                options.audio_encoding.max_bitrate = 32000
+                options.audio_encoding.max_bitrate = 48000
             except Exception:
                 pass
 
@@ -522,7 +525,7 @@ class _RoomBot:
             )
             self._outbound_tasks[target_peer_id] = task
             logger.info(
-                "Published isolated track %s (sid=%s, dtx=False, red=True, 32kbps) in room=%s",
+                "Published isolated track %s (sid=%s, dtx=False, red=True, 48kbps) in room=%s",
                 track_name,
                 getattr(pub, "sid", ""),
                 self.room_id,
@@ -563,14 +566,22 @@ class _RoomBot:
                 )
 
     async def _run_outbound_pacer(self, target_peer_id: str, source: Any) -> None:
-        """Low-latency monotonic 20ms pacing loop draining RoomManager's outbound ring buffer."""
+        """Studio-smooth monotonic 20ms pacing loop draining RoomManager's outbound buffer."""
         rtc = self._rtc
         sample_rate = self.settings.output_sample_rate
         frame_ms = self.settings.frame_ms
         frame_s = frame_ms / 1000.0
         samples_per_frame = (sample_rate * frame_ms) // 1000
         silence_bytes = bytes(samples_per_frame * 2)
-        min_keepalive_s = 0.02  # Keep Rust queue <= 20ms when idle for snappy speech onset.
+        min_keepalive_s = 0.04  # 40ms keepalive prevents Windows timer jitter crackle.
+
+        winmm_active = False
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+                winmm_active = True
+            except Exception:
+                winmm_active = False
 
         next_deadline = time.monotonic()
         try:
@@ -585,10 +596,9 @@ class _RoomBot:
                     frame_bytes = silence_bytes
                     is_underrun = True
 
+                # Skip only synthetic underrun silence frames (never compress real 20ms speech pauses!).
                 should_capture = True
-                if (is_underrun or frame_bytes == silence_bytes) and hasattr(
-                    source, "queued_duration"
-                ):
+                if is_underrun and hasattr(source, "queued_duration"):
                     try:
                         if float(source.queued_duration) >= min_keepalive_s:
                             should_capture = False
@@ -629,6 +639,12 @@ class _RoomBot:
                     room_id=self.room_id,
                     peer_id=target_peer_id,
                 )
+        finally:
+            if winmm_active:
+                try:
+                    ctypes.windll.winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
 
     async def publish_json(self, payload: dict[str, Any], topic: str) -> None:
         if self._closing or not self._connected or self._room is None:
@@ -710,6 +726,21 @@ class _RoomBot:
                 claimed_peer,
             )
             return
+
+        # Lock down lk.control config mutations to Host when room has a host_token.
+        if hasattr(self.room_manager, "get_host_token"):
+            expected_host_token = self.room_manager.get_host_token(self.room_id)
+            if expected_host_token:
+                provided = msg.get("host_token")
+                if not isinstance(provided, str) or not hmac.compare_digest(
+                    provided.encode("utf-8"), expected_host_token.encode("utf-8")
+                ):
+                    logger.warning(
+                        "Rejected unprivileged lk.control update room=%s sender=%s",
+                        self.room_id,
+                        sender_id,
+                    )
+                    return
 
         updates = self._validate_control_updates(msg)
         if not updates:

@@ -1,0 +1,28 @@
+{
+  "id": "friendly_rapport",
+  "name": "Friendly Rapport & Follow-Up",
+  "description": "Warm, approachable, trust-building conversational tone for check-ins, referrals, client relationship building, and soft follow-ups.",
+  "tone_notes": "Sound genuinely warm, friendly, natural, and conversational — like a trusted long-term partner checking in over coffee. Keep wording relaxed and personable while staying respectful and professional.",
+  "preserve_terms": [
+    "check-in",
+    "follow-up",
+    "roadmap",
+    "feedback",
+    "demo",
+    "launch",
+    "update",
+    "team",
+    "timeline",
+    "milestone",
+    "referral"
+  ],
+  "glossary": [
+    { "source": "کیسے چل رہا ہے سب", "target": "how's everything going on your end?", "note": "Keep warmth and conversational ease" },
+    { "source": "کچھ اور چاہیے ہو تو بتائیں", "target": "just let me know anytime—happy to jump in", "note": "Supportive partner tone" },
+    { "source": "بہت شکریہ", "target": "really appreciate it—thank you so much", "note": "Warm American phrasing" }
+  ],
+  "direction_rules": {
+    "en": "Output warm, friendly, natural American English that builds rapport and trust without sounding stiff or scripted.",
+    "ur": "Output warm, polite, natural conversational Pakistani Urdu keeping common tech/business terms in English."
+  }
+}

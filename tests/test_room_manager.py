@@ -80,7 +80,7 @@ def _make_manager(
     )
     store = ProfileStore(tmp_path / "profiles")
     telemetry = TelemetryStore(tmp_path / "logs")
-    kwargs = {"driver_factory": driver_factory}
+    kwargs = {"driver_factory": driver_factory, "speech_onset_frames": 1}
     if clock is not None:
         kwargs["clock"] = clock
     return RoomManager(settings, store, telemetry, **kwargs)
@@ -245,8 +245,11 @@ async def test_ducking_byte_fifo_handles_10ms_chunks_and_caps_drift(tmp_path: Pa
     assert underrun is False
     samples = np.frombuffer(frame, dtype=np.int16)
     assert samples.shape[0] == 480
-    # Entire 20ms frame (no 10ms-on/10ms-off zero-padding gap!) should be ~1200 (10000 * 0.12).
-    assert np.allclose(samples, 1200, atol=2)
+    # Entire 20ms frame carries gated audio across both 10ms halves (smooth fade-in/out edges).
+    assert int(samples[0]) == 0
+    assert np.allclose(samples[100:200], 1200, atol=2)
+    assert np.allclose(samples[280:380], 1200, atol=2)
+    assert int(samples[-1]) == 0
 
     # Overfill with 100 x 10ms chunks (1000ms) -> FIFO must stay capped at <= 400ms (20 * 640 bytes).
     for _ in range(100):
@@ -491,4 +494,73 @@ async def test_ducking_byte_fifo_skips_passthrough_and_clears_on_disable(tmp_pat
     assert len(mgr._rooms["rp"].duck_buffers["b"]) == 0
     await mgr.update_peer_config("rp", "b", {"ducking_enabled": False})
     assert len(mgr._rooms["rp"].duck_buffers["b"]) == 0
+    await mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_host_master_controls_and_two_frame_onset_debounce(tmp_path: Path):
+    created: list[RecordingDriver] = []
+
+    def factory():
+        d = RecordingDriver()
+        created.append(d)
+        return d
+
+    settings = Settings(
+        duplex_mode="half_duplex",
+        swap_mode="hard_swap",
+        prebuffer_ms=20,
+        max_buffer_ms=1200,
+        default_ducking_level=0.0,
+        profiles_dir=str(tmp_path / "profiles"),
+        logs_dir=str(tmp_path / "logs"),
+    )
+    store = ProfileStore(tmp_path / "profiles")
+    telemetry = TelemetryStore(tmp_path / "logs")
+    mgr = RoomManager(settings, store, telemetry, driver_factory=factory, speech_onset_frames=2)
+
+    mgr.stage_peer("studio-1", PeerConfig(peer_id="host-1", role="host", hear_language="ur"))
+    host_token = mgr.get_host_token("studio-1")
+    assert host_token is not None
+
+    # Host configures room BEFORE guest joins.
+    state = await mgr.update_room_controls(
+        "studio-1",
+        {
+            "host_hear_language": "ur",
+            "guest_hear_language": "ja",
+            "profile_id": "client_hunting_energetic",
+            "vad_silence_duration_ms": 150,
+            "ducking_gain": 0.05,
+        },
+    )
+    assert "host_token" not in state
+    assert state["default_guest_hear_language"] == "ja"
+    assert state["profile_id"] == "client_hunting_energetic"
+    assert state["vad_silence_duration_ms"] == 150
+    assert state["ducking_enabled"] is True
+    assert state["ducking_gain"] == pytest.approx(0.05)
+
+    # Guest connects and inherits Host's configured language, profile, and mix %!
+    mgr.mark_peer_connected("studio-1", "host-1", "Host")
+    mgr.stage_peer("studio-1", PeerConfig(peer_id="guest-1", role="guest", hear_language="en"))
+    guest_cfg = mgr.mark_peer_connected("studio-1", "guest-1", "Client")
+    assert guest_cfg.hear_language == "ja"
+    assert guest_cfg.profile_id == "client_hunting_energetic"
+    assert guest_cfg.ducking_gain == pytest.approx(0.05)
+
+    # 2-frame debounce: single click does NOT open Gemini; 2nd consecutive speech frame DOES!
+    await mgr.ingest_peer_audio("studio-1", "host-1", _speech_pcm_16k())
+    assert len(created) == 0
+    await mgr.ingest_peer_audio("studio-1", "host-1", _speech_pcm_16k())
+    assert len(created) == 1
+    assert created[0].target_lang == "ja"
+
+    # Setting ducking_gain=0.0 disables ducking & clears buffers cleanly.
+    st2 = await mgr.update_room_controls("studio-1", {"ducking_gain": 0.0, "guest_hear_language": "en"})
+    assert st2["ducking_enabled"] is False
+    assert len(mgr._rooms["studio-1"].duck_buffers["guest-1"]) == 0
+    assert len(created) == 2
+    assert created[1].target_lang == "en"
+    assert "host_token" not in st2
     await mgr.close_all()
