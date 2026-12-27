@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Live Voice Translator — Video Call</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/vendor/livekit-client.umd.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="status-dot" id="statusDot" aria-hidden="true"></span>
+        <div>
+          <h1>Live Voice Translator</h1>
+          <p class="subtitle">Real-time bilingual call · Speaking language auto-detected</p>
+        </div>
+      </div>
+      <div class="badges">
+        <span class="badge" id="connBadge">Ready · Click Join</span>
+        <span class="badge badge-signal" id="qualityBadge" title="Connection quality">
+          <span class="signal-bars" id="signalBars" data-level="0" aria-hidden="true">
+            <i></i><i></i><i></i><i></i>
+          </span>
+          <span id="qualityText">—</span>
+        </span>
+        <span class="badge badge-muted" id="modeBadge">mode: —</span>
+        <span class="badge badge-muted" id="ttfaBadge">TTFA: —</span>
+        <button type="button" class="btn btn-compact" id="copyInviteBtn" title="Copy invite link for the other person">
+          🔗 Copy Link
+        </button>
+        <button type="button" class="btn btn-compact mobile-only" id="openSettingsBtn" aria-expanded="false">
+          ⚙️ Settings
+        </button>
+      </div>
+    </header>
+
+    <div class="banner banner-tip" id="headphonesBanner" role="note">
+      <strong>🎧 Use headphones or 2 separate devices:</strong>
+      Opening 2 unmuted tabs on the same laptop plays <strong>both voices simultaneously</strong> and causes a speaker→mic feedback loop.
+      For single-laptop testing, click <strong>Speaker</strong> mute on one tab.
+    </div>
+
+    <div class="banner banner-warn hidden" id="mediaWarningBanner" role="alert">
+      <strong>Camera / Microphone:</strong>
+      <span id="mediaWarningText">
+        Browsers require <code>https://</code> (or <code>localhost</code>) for mic/camera over LAN IP.
+      </span>
+    </div>
+
+    <div class="banner banner-row banner-error hidden" id="statusAlertBanner" role="alert" aria-live="assertive">
+      <span id="statusAlertText"></span>
+      <button type="button" class="banner-close" id="dismissStatusAlertBtn" aria-label="Dismiss alert">✕</button>
+    </div>
+
+    <div class="banner banner-row banner-info hidden" id="noticeBanner" role="status">
+      <span id="noticeText"></span>
+      <div class="banner-actions">
+        <button type="button" class="btn btn-compact hidden" id="passthroughSwitchBtn">Switch to Urdu</button>
+        <button type="button" class="banner-close hidden" id="dismissNoticeBtn" aria-label="Dismiss notice">✕</button>
+      </div>
+    </div>
+
+    <main class="layout">
+      <section class="stage">
+        <div class="video-grid">
+          <div class="video-tile video-remote" id="remoteTile">
+            <video id="remoteVideo" autoplay playsinline muted></video>
+            <div class="video-placeholder" id="remotePlaceholder">
+              <div class="placeholder-icon">🎥</div>
+              <p>Waiting for remote participant video…</p>
+              <small>Original remote voice is isolated; you hear translated audio only (<code>to:you</code>).</small>
+            </div>
+            <div class="tile-label" id="remoteLabel">Remote Participant</div>
+
+            <!-- Centered mobile autoplay recovery overlay -->
+            <button type="button" class="tap-audio-overlay hidden" id="tapToHearBtn">
+              🔊 Tap to Hear Translation
+            </button>
+
+            <!-- Compact 2-line caption overlay inside video stage -->
+            <div class="captions-overlay" aria-live="polite">
+              <div class="caption-line caption-source" id="sourceCaption" dir="auto"></div>
+              <div class="caption-line caption-translated" id="translatedCaption" dir="auto"></div>
+            </div>
+          </div>
+
+          <div class="video-tile video-local" id="localTile">
+            <video id="localVideo" autoplay playsinline muted></video>
+            <div class="video-placeholder" id="localPlaceholder">
+              <div class="placeholder-icon">📷</div>
+              <p>Camera preview</p>
+            </div>
+            <div class="mic-meter" aria-hidden="true">
+              <div class="mic-meter-fill" id="micMeterFill"></div>
+            </div>
+            <div class="tile-label" id="localLabel">You · Preview</div>
+          </div>
+        </div>
+
+        <div class="call-bar">
+          <button type="button" class="btn btn-pill btn-icon" id="toggleMicBtn" disabled title="Toggle microphone">
+            🎤 <span>Mic On</span>
+          </button>
+          <button type="button" class="btn btn-pill btn-icon" id="toggleCamBtn" disabled title="Toggle camera">
+            📹 <span>Cam On</span>
+          </button>
+          <button type="button" class="btn btn-pill btn-icon" id="toggleSpeakerBtn" title="Mute translated audio playback in this tab">
+            🔊 <span>Speaker On</span>
+          </button>
+          <button type="button" class="btn btn-pill btn-primary" id="joinBtn">Join Call</button>
+          <button type="button" class="btn btn-pill btn-danger hidden" id="leaveBtn">End Call</button>
+        </div>
+
+        <div class="captions-footer">
+          <span class="caption-meta" id="roomStateSummary">Room: idle</span>
+          <span class="caption-meta" id="micSilenceHint"></span>
+        </div>
+      </section>
+
+      <aside class="controls-panel" id="controlsPanel">
+        <div class="controls-header">
+          <h2>Call Settings</h2>
+          <button type="button" class="banner-close mobile-only" id="closeSettingsBtn" aria-label="Close settings">✕</button>
+        </div>
+
+        <label class="field">
+          <span>Room ID</span>
+          <input type="text" id="roomIdInput" value="client-demo-1" maxlength="64" placeholder="e.g. client-demo-1" />
+        </label>
+
+        <label class="field">
+          <span>Display Name</span>
+          <input type="text" id="displayNameInput" value="Host" maxlength="64" placeholder="Your name" />
+        </label>
+
+        <label class="field" id="accessCodeField">
+          <span>Access Code <small>(if configured on server)</small></span>
+          <input type="password" id="accessCodeInput" placeholder="Leave blank if open dev mode" autocomplete="off" />
+        </label>
+
+        <hr class="divider" />
+
+        <label class="field">
+          <span>Language I want to <strong>HEAR</strong></span>
+          <select id="hearLangSelect">
+            <option value="en">English (US)</option>
+            <option value="ur">Urdu (اردو)</option>
+            <option value="ja">Japanese (日本語)</option>
+            <option value="zh">Chinese (中文)</option>
+          </select>
+          <small class="hint">Speaking language is auto-detected — just speak naturally.</small>
+        </label>
+
+        <label class="field">
+          <span>Voice</span>
+          <select id="voiceSelect">
+            <option value="auto">auto (Instant Voice Replication)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Client Profile (Glossary &amp; Tone)</span>
+          <select id="profileSelect">
+            <option value="default_client_call">default_client_call</option>
+          </select>
+          <small class="hint">Changing language, voice, or profile mid-call swaps the live session.</small>
+        </label>
+
+        <label class="toggle-row">
+          <input type="checkbox" id="duckingToggle" />
+          <span>
+            <strong>Original voice ducking (12%)</strong>
+            <small class="hint">Server-side quiet PCM mix behind translation (safe, no double-audio loop).</small>
+          </span>
+        </label>
+
+        <div class="info-card">
+          <h3>Track Isolation Active</h3>
+          <ul>
+            <li><code>autoSubscribe: false</code> enforced</li>
+            <li>Subscribes to remote <strong>video only</strong></li>
+            <li>Audio exclusively from bot track <code id="expectedTrackCode">to:&lt;you&gt;</code></li>
+            <li>Bot data packets identity-verified</li>
+          </ul>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Visually hidden (NOT display:none) so mobile Safari/Chrome play WebRTC audio reliably -->
+    <div id="audioSink" class="audio-sink" aria-hidden="true"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

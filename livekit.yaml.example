@@ -1,0 +1,40 @@
+# LiveKit Server configuration template for local Windows LAN testing
+# Copy to livekit.yaml and edit keys + node_ip before running:
+#   .\bin\livekit-server.exe --config livekit.yaml
+#
+# NOTE:
+# - livekit-server.exe does NOT provide top-level TLS for client HTTP/WS signaling.
+#   Use Caddyfile.example (mkcert) in front of :7880 for wss:// on local Wi-Fi,
+#   OR use LiveKit Cloud Free Tier (wss://...) to avoid local TLS & UDP/NAT issues.
+# - Do NOT use cloudflared/ngrok free tunnels for WebRTC UDP media (50000-50200).
+
+port: 7880
+
+# Required so phones/other laptops on your LAN can reach LiveKit (default binds loopback)
+bind_addresses:
+  - "0.0.0.0"
+
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50200
+  # Keep false for local LAN Wi-Fi testing
+  use_external_ip: false
+
+  # IMPORTANT (Hyper-V / WSL2 / Docker virtual adapter trap on Windows!):
+  # If ICE chooses a vEthernet / WSL IP instead of your Wi-Fi IP, audio/video will hang.
+  # Find your Wi-Fi IPv4 via `ipconfig` and uncomment + set it here (or pass --node-ip):
+  # node_ip: "192.168.1.50"
+
+# Replace these with strong random secrets for anything beyond localhost dev.
+# Must match LIVEKIT_API_KEY and LIVEKIT_API_SECRET in .env.
+keys:
+  devkey: secret
+
+logging:
+  level: info
+
+# Optional: embedded TURN is NOT needed for same-LAN Wi-Fi dev (--dev / local testing).
+# For 4G/cellular or external USA client calls, use LiveKit Cloud Free Tier instead.
+# turn:
+#   enabled: false

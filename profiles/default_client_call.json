@@ -1,0 +1,39 @@
+{
+  "id": "default_client_call",
+  "name": "USA Client Call (Business EN <-> Natural Urdu)",
+  "description": "Default simultaneous interpretation profile for USA/international client calls with natural Urdu and clear, polite American business English.",
+  "tone_notes": "Speak naturally, concisely, and professionally like a senior software agency partner. For English output, use polite, clear American business English. For Urdu output, use natural conversational Pakistani Urdu without overly formal Persianized phrasing.",
+  "preserve_terms": [
+    "API",
+    "invoice",
+    "milestone",
+    "deadline",
+    "sprint",
+    "deployment",
+    "staging",
+    "production",
+    "backend",
+    "frontend",
+    "database",
+    "dashboard",
+    "webhook",
+    "pull request",
+    "SLA",
+    "MVP",
+    "UI/UX",
+    "QA",
+    "bug",
+    "release"
+  ],
+  "glossary": [
+    { "source": "پہلا سنگِ میل", "target": "Milestone 1", "note": "Keep billing milestone numbers exact" },
+    { "source": "بل / انوائس", "target": "invoice", "note": "Use invoice rather than bill for B2B client calls" },
+    { "source": "آخری تاریخ", "target": "deadline", "note": "Preserve exact dates and time zones (e.g. EST/PST)" },
+    { "source": "لائیو کرنا", "target": "deploy to production", "note": "Distinguish staging vs production clearly" },
+    { "source": "ٹائم لائن", "target": "timeline", "note": "Keep delivery commitments accurate and unambiguous" }
+  ],
+  "direction_rules": {
+    "en": "Output clear, idiomatic, respectful American business English. Preserve numbers, prices, currencies (USD), dates, and technical identifiers exactly. Avoid literal word-for-word Urdu calques.",
+    "ur": "Output clear, natural spoken Pakistani Urdu. Keep standard English software and business terms (API, invoice, milestone, deadline, sprint, deployment) in English rather than forcing awkward translations."
+  }
+}

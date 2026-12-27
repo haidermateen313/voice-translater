@@ -1,0 +1,44 @@
+{
+  "id": "tech_meeting",
+  "name": "Software Agency Tech Meeting",
+  "description": "Engineering standups, architecture reviews, and debugging sessions preserving exact technical terminology, identifiers, and metrics.",
+  "tone_notes": "Keep interpretation crisp, direct, and technically accurate. Prioritize exact names, error codes, latencies, versions, and commands over stylistic flourish.",
+  "preserve_terms": [
+    "API",
+    "REST",
+    "GraphQL",
+    "WebSocket",
+    "WebRTC",
+    "SFU",
+    "DNS",
+    "TLS",
+    "HTTPS",
+    "OAuth",
+    "JWT",
+    "CI/CD",
+    "Docker",
+    "Kubernetes",
+    "Postgres",
+    "Redis",
+    "latency",
+    "throughput",
+    "payload",
+    "endpoint",
+    "schema",
+    "migration",
+    "rollback",
+    "sprint",
+    "deployment",
+    "PR"
+  ],
+  "glossary": [
+    { "source": "لائیو ایشو / بگ", "target": "production bug", "note": "Preserve severity and affected service" },
+    { "source": "سپیڈ کم ہے", "target": "high latency", "note": "Preserve millisecond figures verbatim" },
+    { "source": "پرانے ورژن پر واپس", "target": "rollback", "note": "Use rollback for release reversions" },
+    { "source": "ٹیسٹ سرور", "target": "staging environment", "note": "Keep staging vs dev vs prod distinct" }
+  ],
+  "direction_rules": {
+    "en": "Translate into concise engineering American English. Keep acronym casing, file paths, HTTP status codes, version numbers, and metrics exact.",
+    "ur": "Translate explanations into natural Urdu while keeping technical nouns, commands, HTTP codes, stack terms, and acronyms verbatim in English."
+  }
+}

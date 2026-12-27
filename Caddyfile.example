@@ -1,0 +1,21 @@
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+# Caddy reverse proxy example for same-origin local Wi-Fi HTTPS + WSS testing (mkcert)
+# Proxies /rtc* -> LiveKit (:7880) and everything else -> FastAPI (:8000).
+# Copy to Caddyfile, replace 192.168.1.17 with your Wi-Fi IPv4, and run:
+#   caddy run --config Caddyfile
+
+https://192.168.1.17:8443, https://localhost:8443 {
+	tls certs/dev.pem certs/dev-key.pem
+
+	handle /rtc* {
+		reverse_proxy 127.0.0.1:7880
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8000
+	}
+}
